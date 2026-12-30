@@ -1,0 +1,219 @@
+//! CLI argument definitions and strict validation for `bayes-bisect`.
+
+use std::path::PathBuf;
+
+use clap::{Args, Parser, Subcommand};
+
+use crate::math::PriorConfig;
+use crate::runner::StressMode;
+
+/// Bayesian git bisect and schedule-perturbation runner for intermittent test failures.
+#[derive(Parser, Debug)]
+#[command(name = "bayes-bisect", version, about)]
+pub struct Cli {
+    #[command(subcommand)]
+    pub command: Commands,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum Commands {
+    /// Run Bayesian bisection over a git commit range using isolated detached worktrees.
+    Run(RunArgs),
+    /// Run reproducible Monte-Carlo benchmarks comparing Bayesian bisection against repeat-N.
+    Bench(BenchArgs),
+    /// Reconstruct and verify posterior inference offline from a saved `--json-out` audit report.
+    ReplayLog(ReplayLogArgs),
+}
+
+#[derive(Args, Debug)]
+pub struct BenchArgs {
+    /// Number of candidate commits in the simulated history.
+    #[arg(long, default_value_t = 1000, value_parser = parse_commits)]
+    pub commits: usize,
+    /// Comma-separated failure probabilities in `(0, 1)`.
+    #[arg(long, default_value = "0.05,0.0833,0.15,0.30,0.50", value_delimiter = ',', value_parser = parse_rate)]
+    pub rates: Vec<f64>,
+    /// Number of Monte-Carlo trials per failure rate.
+    #[arg(long, default_value_t = 500, value_parser = parse_trials)]
+    pub trials: usize,
+    /// Deterministic PRNG seed.
+    #[arg(long, default_value_t = 20261221)]
+    pub seed: u64,
+    /// Posterior confidence threshold for stopping.
+    #[arg(long, default_value_t = 0.995)]
+    pub confidence: f64,
+    /// Beta prior alpha for post-culprit failure rate p_1.
+    #[arg(long, default_value_t = 1.0)]
+    pub prior_alpha: f64,
+    /// Beta prior beta for post-culprit failure rate p_1.
+    #[arg(long, default_value_t = 3.0)]
+    pub prior_beta: f64,
+    /// Emit structured JSON benchmark output instead of an ASCII table.
+    #[arg(long, default_value_t = false)]
+    pub json: bool,
+    /// Exit non-zero if geometric mean speedup vs unknown-p repeat-N is below this threshold.
+    #[arg(long)]
+    pub assert_speedup: Option<f64>,
+    /// Optional output directory for light/dark SVG posterior waterfall plates.
+    #[arg(long)]
+    pub emit_waterfall_dir: Option<PathBuf>,
+}
+
+#[derive(Args, Debug)]
+pub struct RunArgs {
+    /// Path to the target git repository (defaults to current directory).
+    #[arg(long, default_value = ".")]
+    pub repo: PathBuf,
+    /// Known-good ancestor revision.
+    #[arg(long)]
+    pub good: String,
+    /// Known-bad descendant revision.
+    #[arg(long)]
+    pub bad: String,
+    /// Posterior probability threshold for single-culprit termination.
+    #[arg(long, default_value_t = 0.995)]
+    pub confidence: f64,
+    /// Maximum number of candidate test runs before stopping with exit code 2.
+    #[arg(long, default_value_t = 400, value_parser = parse_max_runs)]
+    pub max_runs: usize,
+    /// Beta prior alpha for post-culprit failure rate p_1.
+    #[arg(long, default_value_t = 1.0)]
+    pub prior_alpha: f64,
+    /// Beta prior beta for post-culprit failure rate p_1.
+    #[arg(long, default_value_t = 3.0)]
+    pub prior_beta: f64,
+    /// Optional pre-culprit background noise prior `alpha0,beta0` (e.g. `0.5,50.0`).
+    #[arg(long, value_parser = parse_noise_prior)]
+    pub noise_prior: Option<(f64, f64)>,
+    /// Number of parallel ephemeral detached git worktrees.
+    #[arg(long, default_value_t = 1, value_parser = parse_jobs)]
+    pub jobs: usize,
+    /// Schedule-perturbation mode (`none`, `yield-jitter`, `core-pin`).
+    #[arg(long, default_value = "none")]
+    pub stress: StressMode,
+    /// Per-run command timeout in milliseconds.
+    #[arg(long, default_value_t = 30_000, value_parser = clap::value_parser!(u64).range(1..=86_400_000))]
+    pub timeout_ms: u64,
+    /// Optional output path for the structured JSON audit report.
+    #[arg(long)]
+    pub json_out: Option<PathBuf>,
+    /// Suppress per-step terminal progress sparklines.
+    #[arg(long, default_value_t = false)]
+    pub quiet: bool,
+    /// Test command and arguments (after `--`).
+    #[arg(last = true, required = true, num_args = 1..)]
+    pub test_cmd: Vec<String>,
+}
+
+#[derive(Args, Debug)]
+pub struct ReplayLogArgs {
+    /// Path to a JSON audit report previously written by `bayes-bisect run --json-out`.
+    pub report_path: PathBuf,
+    /// Optional override for posterior confidence threshold.
+    #[arg(long)]
+    pub confidence: Option<f64>,
+    /// Optional override for post-culprit Beta prior alpha.
+    #[arg(long)]
+    pub prior_alpha: Option<f64>,
+    /// Optional override for post-culprit Beta prior beta.
+    #[arg(long)]
+    pub prior_beta: Option<f64>,
+    /// Optional override for background noise prior `alpha0,beta0`.
+    #[arg(long, value_parser = parse_noise_prior)]
+    pub noise_prior: Option<(f64, f64)>,
+    /// Optional path to write the replayed JSON audit report.
+    #[arg(long)]
+    pub json_out: Option<PathBuf>,
+}
+
+impl RunArgs {
+    pub fn prior_config(&self) -> Result<PriorConfig, String> {
+        let cfg = PriorConfig {
+            culprit_alpha: self.prior_alpha,
+            culprit_beta: self.prior_beta,
+            background_noise: self.noise_prior,
+            confidence_stop: self.confidence,
+        };
+        cfg.validate().map_err(|e| e.to_string())?;
+        Ok(cfg)
+    }
+}
+
+/// Parses a comma-separated positive `(alpha0, beta0)` noise prior pair.
+pub fn parse_noise_prior(raw: &str) -> Result<(f64, f64), String> {
+    let parts: Vec<&str> = raw.split(',').collect();
+    if parts.len() != 2 {
+        return Err(format!(
+            "expected 'alpha,beta' for --noise-prior, got {raw:?}"
+        ));
+    }
+    let a: f64 = parts[0]
+        .trim()
+        .parse()
+        .map_err(|_| format!("invalid alpha in --noise-prior: {:?}", parts[0]))?;
+    let b: f64 = parts[1]
+        .trim()
+        .parse()
+        .map_err(|_| format!("invalid beta in --noise-prior: {:?}", parts[1]))?;
+    if !a.is_finite()
+        || a <= 0.0
+        || a > crate::math::prior::MAX_PRIOR_PARAM
+        || !b.is_finite()
+        || b <= 0.0
+        || b > crate::math::prior::MAX_PRIOR_PARAM
+    {
+        return Err("--noise-prior values must be finite and in (0, 1e6]".to_owned());
+    }
+    Ok((a, b))
+}
+
+fn parse_max_runs(raw: &str) -> Result<usize, String> {
+    let val: usize = raw
+        .parse()
+        .map_err(|_| format!("invalid --max-runs value: {raw:?}"))?;
+    if !(1..=100_000).contains(&val) {
+        return Err(format!("--max-runs must be in 1..=100000, got {val}"));
+    }
+    Ok(val)
+}
+
+fn parse_jobs(raw: &str) -> Result<usize, String> {
+    let val: usize = raw
+        .parse()
+        .map_err(|_| format!("invalid --jobs value: {raw:?}"))?;
+    if !(1..=64).contains(&val) {
+        return Err(format!("--jobs must be in 1..=64, got {val}"));
+    }
+    Ok(val)
+}
+
+fn parse_commits(raw: &str) -> Result<usize, String> {
+    let val: usize = raw
+        .parse()
+        .map_err(|_| format!("invalid --commits value: {raw:?}"))?;
+    if !(2..=50_000).contains(&val) {
+        return Err(format!("--commits must be in 2..=50000, got {val}"));
+    }
+    Ok(val)
+}
+
+fn parse_trials(raw: &str) -> Result<usize, String> {
+    let val: usize = raw
+        .parse()
+        .map_err(|_| format!("invalid --trials value: {raw:?}"))?;
+    if !(1..=50_000).contains(&val) {
+        return Err(format!("--trials must be in 1..=50000, got {val}"));
+    }
+    Ok(val)
+}
+
+fn parse_rate(raw: &str) -> Result<f64, String> {
+    let trimmed = raw.trim();
+    let val: f64 = trimmed
+        .parse()
+        .map_err(|_| format!("invalid rate in --rates: {trimmed:?}"))?;
+    if !val.is_finite() || val <= 0.0 || val >= 1.0 {
+        return Err(format!("each rate must be strictly in (0, 1), got {val}"));
+    }
+    Ok(val)
+}
