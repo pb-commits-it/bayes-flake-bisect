@@ -77,7 +77,11 @@ pub fn render_sparkline(posterior: &[f64], width: usize) -> String {
 }
 
 pub fn print_step_line(trial: &TrialRecord, engine: &PosteriorEngine) {
-    let spark = render_sparkline(engine.posterior_distribution(), 28);
+    print_step_line_dist(trial, engine.posterior_distribution());
+}
+
+pub fn print_step_line_dist(trial: &TrialRecord, posterior: &[f64]) {
+    let spark = render_sparkline(posterior, 28);
     let short = short_oid(&trial.commit_oid, 10);
     let tag = match trial.outcome {
         crate::runner::RunOutcome::Pass => "PASS",
@@ -168,6 +172,44 @@ pub fn print_summary(report: &BisectReport) {
             eprintln!(
                 "\nINTERRUPTED after {} candidate runs; ephemeral worktrees cleaned up.",
                 report.total_runs
+            );
+        }
+    }
+    if let Some(mf) = &report.multi_fault {
+        let cps: Vec<String> = mf
+            .map_hypothesis
+            .change_points
+            .iter()
+            .zip(mf.map_hypothesis.change_point_oids.iter())
+            .map(|(idx, oid)| format!("c#{idx} ({})", short_oid(oid, 10)))
+            .collect();
+        let rates: Vec<String> = mf
+            .map_hypothesis
+            .regime_rates
+            .iter()
+            .map(|r| format!("{:.3}", r))
+            .collect();
+        let bf_str = match mf.max_multi_log_bf {
+            Some(v) => format!("{v:.2}"),
+            None if mf.single_impossible => "+inf".to_owned(),
+            None => "-inf".to_owned(),
+        };
+        println!(
+            "  model: requested={} verdict={} winning={} max_ln_bf={}",
+            mf.requested_model, mf.verdict, mf.winning_model, bf_str
+        );
+        println!(
+            "  multi-fault MAP: [{}] ({:.2}%, regime={}, rates=[{}])",
+            cps.join(", "),
+            mf.map_hypothesis.posterior_probability * 100.0,
+            mf.map_hypothesis.regime,
+            rates.join(", ")
+        );
+        if !mf.dropped_models.is_empty() {
+            let dropped: Vec<String> = mf.dropped_models.iter().map(ToString::to_string).collect();
+            println!(
+                "  note: models dropped due to block complexity cap: {}",
+                dropped.join(", ")
             );
         }
     }

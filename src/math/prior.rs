@@ -75,13 +75,15 @@ impl PriorConfig {
     }
 }
 
-/// Errors returned by [`super::PosteriorEngine`].
+/// Errors returned by [`super::PosteriorEngine`] and [`super::MultiFaultEngine`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PosteriorError {
     InvalidPrior(&'static str),
     CommitIndexOutOfBounds { idx: usize, len: usize },
     ZeroNoiseContradiction { commit_idx: usize },
     AllCandidatesUntestable,
+    UnsupportedGraphForModel(&'static str),
+    ModelComplexityExceeded { blocks: usize, max_blocks: usize },
 }
 
 impl fmt::Display for PosteriorError {
@@ -98,6 +100,13 @@ impl fmt::Display for PosteriorError {
             Self::AllCandidatesUntestable => {
                 write!(f, "all remaining culprit candidates are marked untestable")
             }
+            Self::UnsupportedGraphForModel(msg) => {
+                write!(f, "commit graph is unsupported for requested fault model: {msg}")
+            }
+            Self::ModelComplexityExceeded { blocks, max_blocks } => write!(
+                f,
+                "compressed block count {blocks} exceeds model limit {max_blocks}"
+            ),
         }
     }
 }

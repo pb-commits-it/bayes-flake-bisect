@@ -5,16 +5,20 @@ use std::thread;
 
 use crate::git::dag::{load_commit_dag, load_commit_subjects, repo_toplevel};
 use crate::git::worktree_pool::WorktreePool;
-use crate::math::{PosteriorEngine, PosteriorError, StepRecommendation};
+use crate::math::{
+    FaultModel, MultiFaultConfig, MultiFaultEngine, PosteriorEngine, PosteriorError,
+    StepRecommendation,
+};
 use crate::runner::exec::{
     run_command_in_dir, RunConfig, RunOutcome, RunResult, DEFAULT_MAX_OUTPUT_BYTES,
 };
 use crate::runner::signals::{install_signal_handlers, is_interrupted};
 
 use super::args::RunArgs;
-use super::display::{print_step_line, print_summary};
+use super::display::{print_step_line, print_step_line_dist, print_summary};
 use super::report::{
-    build_report, signal_exit_code, status_exit_code, write_report_json, BisectStatus, TrialRecord,
+    build_multi_fault_report, build_report, signal_exit_code, status_exit_code, write_report_json,
+    BisectStatus, TrialRecord,
 };
 
 pub fn execute_run(args: &RunArgs) -> ExitCode {
@@ -34,6 +38,21 @@ pub fn execute_run(args: &RunArgs) -> ExitCode {
         .iter()
         .map(|oid| subj_map.get(oid).cloned().unwrap_or_default())
         .collect();
+
+    if args.model == FaultModel::Single {
+        return execute_run_single(args, prior, &repo_root, dag, &bad_oid, &subjects);
+    }
+    execute_run_multi(args, prior, &repo_root, dag, &bad_oid, &subjects)
+}
+
+fn execute_run_single(
+    args: &RunArgs,
+    prior: crate::math::PriorConfig,
+    repo_root: &std::path::Path,
+    dag: crate::math::CommitDag,
+    bad_oid: &str,
+    subjects: &[String],
+) -> ExitCode {
     let mut engine = match PosteriorEngine::new(dag, prior) {
         Ok(e) => e,
         Err(e) => {
@@ -41,7 +60,7 @@ pub fn execute_run(args: &RunArgs) -> ExitCode {
             return ExitCode::from(1);
         }
     };
-    let pool = match WorktreePool::new(&repo_root, args.jobs, &bad_oid) {
+    let pool = match WorktreePool::new(repo_root, args.jobs, bad_oid) {
         Ok(p) => p,
         Err(e) => {
             eprintln!("error: {e}");
@@ -76,7 +95,76 @@ pub fn execute_run(args: &RunArgs) -> ExitCode {
     drop(pool);
     let report = build_report(
         &engine,
-        &subjects,
+        subjects,
+        status,
+        args.stress,
+        args.jobs,
+        candidate_runs,
+        trials,
+    );
+    print_summary(&report);
+    if let Some(path) = &args.json_out {
+        if let Err(e) = write_report_json(path, &report) {
+            eprintln!("error: {e}");
+            return ExitCode::from(1);
+        }
+    }
+    status_exit_code(status)
+}
+
+fn execute_run_multi(
+    args: &RunArgs,
+    prior: crate::math::PriorConfig,
+    repo_root: &std::path::Path,
+    dag: crate::math::CommitDag,
+    bad_oid: &str,
+    subjects: &[String],
+) -> ExitCode {
+    let config = MultiFaultConfig::new(args.model, prior);
+    let mut engine = match MultiFaultEngine::new(dag, config) {
+        Ok(e) => e,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    let pool = match WorktreePool::new(repo_root, args.jobs, bad_oid) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return if is_interrupted() {
+                signal_exit_code()
+            } else {
+                ExitCode::from(1)
+            };
+        }
+    };
+
+    let mut trials = Vec::new();
+    let mut candidate_runs = 0usize;
+    let mut status =
+        match run_multi_preflight(args, &pool, &mut engine, &mut trials, &mut candidate_runs) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("error: {e}");
+                return ExitCode::from(1);
+            }
+        };
+
+    if status == BisectStatus::MaxRunsExhausted {
+        match run_multi_waves(args, &pool, &mut engine, &mut trials, &mut candidate_runs) {
+            Ok(s) => status = s,
+            Err(e) => {
+                eprintln!("error: {e}");
+                return ExitCode::from(1);
+            }
+        }
+    }
+
+    drop(pool);
+    let report = build_multi_fault_report(
+        &engine,
+        subjects,
         status,
         args.stress,
         args.jobs,
@@ -157,6 +245,111 @@ fn run_good_preflight(
     }
 }
 
+/// Multi-fault preflight: probes `good` (idx 0, step 0) AND `bad` tip (idx M, step 1)
+/// so the unprobed tail block starts empty and multi-fault regimes become identifiable.
+fn run_multi_preflight(
+    args: &RunArgs,
+    pool: &WorktreePool,
+    engine: &mut MultiFaultEngine,
+    trials: &mut Vec<TrialRecord>,
+    candidate_runs: &mut usize,
+) -> Result<BisectStatus, String> {
+    let cfg = RunConfig {
+        timeout_ms: args.timeout_ms,
+        stress: args.stress,
+        core_id: 0,
+        max_output_bytes: DEFAULT_MAX_OUTPUT_BYTES,
+    };
+
+    // 1. Good preflight (commit 0, step 0).
+    let good_oid = engine.dag().oid(0).to_owned();
+    let slot_dir = pool
+        .checkout_slot(0, &good_oid)
+        .map_err(|e| e.to_string())?;
+    let res = run_command_in_dir(slot_dir, &args.test_cmd[0], &args.test_cmd[1..], &cfg)
+        .map_err(|e| e.to_string())?;
+    match res.outcome {
+        RunOutcome::Interrupted => return Ok(BisectStatus::Interrupted),
+        RunOutcome::Skip => {}
+        RunOutcome::Pass | RunOutcome::Fail | RunOutcome::Timeout => {
+            let failed = matches!(res.outcome, RunOutcome::Fail | RunOutcome::Timeout);
+            let contradiction = match engine.record_observation(0, failed) {
+                Ok(()) => false,
+                Err(PosteriorError::ZeroNoiseContradiction { .. }) => true,
+                Err(e) => return Err(e.to_string()),
+            };
+            let (map_idx, map_prob) = engine.map_culprit();
+            trials.push(TrialRecord {
+                step: 0,
+                commit_idx: 0,
+                commit_oid: good_oid,
+                outcome: res.outcome,
+                exit_code: res.exit_code,
+                duration_ms: res.duration_ms,
+                map_culprit_idx: map_idx,
+                map_probability: map_prob,
+                entropy_bits: engine.entropy_bits(),
+            });
+            if contradiction {
+                return Ok(BisectStatus::GoodFailedZeroNoise);
+            }
+        }
+    }
+
+    if *candidate_runs >= args.max_runs {
+        return Ok(BisectStatus::MaxRunsExhausted);
+    }
+
+    // 2. Bad-tip preflight (commit M, step 1 candidate run).
+    let bad_idx = engine.dag().len() - 1;
+    let bad_oid = engine.dag().oid(bad_idx).to_owned();
+    let slot_dir = pool.checkout_slot(0, &bad_oid).map_err(|e| e.to_string())?;
+    let res = run_command_in_dir(slot_dir, &args.test_cmd[0], &args.test_cmd[1..], &cfg)
+        .map_err(|e| e.to_string())?;
+    if res.outcome == RunOutcome::Interrupted || is_interrupted() {
+        return Ok(BisectStatus::Interrupted);
+    }
+    *candidate_runs += 1;
+    let update_res = match res.outcome {
+        RunOutcome::Skip => engine.mark_untestable(bad_idx),
+        RunOutcome::Pass => engine.record_observation(bad_idx, false),
+        RunOutcome::Fail | RunOutcome::Timeout => engine.record_observation(bad_idx, true),
+        RunOutcome::Interrupted => unreachable!(),
+    };
+    match update_res {
+        Ok(()) => {}
+        Err(PosteriorError::ZeroNoiseContradiction { .. }) => {
+            return Ok(BisectStatus::GoodFailedZeroNoise);
+        }
+        Err(PosteriorError::AllCandidatesUntestable) => {
+            return Ok(BisectStatus::AllUntestable);
+        }
+        Err(e) => return Err(e.to_string()),
+    }
+    let (map_idx, map_prob) = engine.map_culprit();
+    let trial = TrialRecord {
+        step: *candidate_runs,
+        commit_idx: bad_idx,
+        commit_oid: bad_oid,
+        outcome: res.outcome,
+        exit_code: res.exit_code,
+        duration_ms: res.duration_ms,
+        map_culprit_idx: map_idx,
+        map_probability: map_prob,
+        entropy_bits: engine.entropy_bits(),
+    };
+    if !args.quiet {
+        print_step_line_dist(&trial, engine.posterior_distribution());
+    }
+    trials.push(trial);
+
+    if engine.is_converged() {
+        Ok(BisectStatus::Converged)
+    } else {
+        Ok(BisectStatus::MaxRunsExhausted)
+    }
+}
+
 fn run_bisect_waves(
     args: &RunArgs,
     pool: &WorktreePool,
@@ -215,6 +408,74 @@ fn run_bisect_waves(
             };
             if !args.quiet {
                 print_step_line(&trial, engine);
+            }
+            trials.push(trial);
+        }
+        if engine.is_converged() {
+            return Ok(BisectStatus::Converged);
+        }
+    }
+    Ok(BisectStatus::MaxRunsExhausted)
+}
+
+fn run_multi_waves(
+    args: &RunArgs,
+    pool: &WorktreePool,
+    engine: &mut MultiFaultEngine,
+    trials: &mut Vec<TrialRecord>,
+    candidate_runs: &mut usize,
+) -> Result<BisectStatus, String> {
+    while *candidate_runs < args.max_runs {
+        if is_interrupted() {
+            return Ok(BisectStatus::Interrupted);
+        }
+        if engine.is_converged() {
+            return Ok(BisectStatus::Converged);
+        }
+        let wave_slots = args.jobs.min(args.max_runs - *candidate_runs);
+        let batch = engine.recommend_next_batch(wave_slots);
+        if batch.is_empty() {
+            return Ok(BisectStatus::AllUntestable);
+        }
+        let wave_results = execute_wave(args, pool, &batch);
+        for (rec, outcome_res) in batch.into_iter().zip(wave_results) {
+            let res = outcome_res?;
+            if res.outcome == RunOutcome::Interrupted || is_interrupted() {
+                return Ok(BisectStatus::Interrupted);
+            }
+            *candidate_runs += 1;
+            let update_res = match res.outcome {
+                RunOutcome::Skip => engine.mark_untestable(rec.commit_idx),
+                RunOutcome::Pass => engine.record_observation(rec.commit_idx, false),
+                RunOutcome::Fail | RunOutcome::Timeout => {
+                    engine.record_observation(rec.commit_idx, true)
+                }
+                RunOutcome::Interrupted => unreachable!(),
+            };
+            match update_res {
+                Ok(()) => {}
+                Err(PosteriorError::ZeroNoiseContradiction { .. }) => {
+                    return Ok(BisectStatus::GoodFailedZeroNoise);
+                }
+                Err(PosteriorError::AllCandidatesUntestable) => {
+                    return Ok(BisectStatus::AllUntestable);
+                }
+                Err(e) => return Err(e.to_string()),
+            }
+            let (map_idx, map_prob) = engine.map_culprit();
+            let trial = TrialRecord {
+                step: *candidate_runs,
+                commit_idx: rec.commit_idx,
+                commit_oid: rec.commit_oid,
+                outcome: res.outcome,
+                exit_code: res.exit_code,
+                duration_ms: res.duration_ms,
+                map_culprit_idx: map_idx,
+                map_probability: map_prob,
+                entropy_bits: engine.entropy_bits(),
+            };
+            if !args.quiet {
+                print_step_line_dist(&trial, engine.posterior_distribution());
             }
             trials.push(trial);
         }

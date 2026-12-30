@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::git::dag::validate_oid;
 use crate::math::dag_model::MAX_LINEAR_NODES;
-use crate::math::{PosteriorEngine, PriorConfig};
+use crate::math::{FaultModel, MultiFaultEngine, MultiFaultSummary, PosteriorEngine, PriorConfig};
 use crate::runner::signals::last_signal;
 use crate::runner::{RunOutcome, StressMode};
 
@@ -75,6 +75,10 @@ pub struct BisectReport {
     pub top_credible: Vec<CredibleCandidate>,
     pub commits: Vec<CommitNode>,
     pub trials: Vec<TrialRecord>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fault_model: Option<FaultModel>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub multi_fault: Option<MultiFaultSummary>,
 }
 
 pub fn build_report(
@@ -129,6 +133,66 @@ pub fn build_report(
         top_credible,
         commits,
         trials,
+        fault_model: None,
+        multi_fault: None,
+    }
+}
+
+pub fn build_multi_fault_report(
+    engine: &MultiFaultEngine,
+    subjects: &[String],
+    status: BisectStatus,
+    stress: StressMode,
+    jobs: usize,
+    total_runs: usize,
+    trials: Vec<TrialRecord>,
+) -> BisectReport {
+    let dag = engine.dag();
+    let (map_idx, map_prob) = engine.map_culprit();
+    let top_credible = engine
+        .top_k_credible(5)
+        .into_iter()
+        .map(|(idx, probability)| CredibleCandidate {
+            commit_idx: idx,
+            commit_oid: dag.oid(idx).to_owned(),
+            probability,
+            subject: subjects.get(idx).cloned().unwrap_or_default(),
+        })
+        .collect();
+    let ambiguous_skipped_oids = engine
+        .ambiguous_skipped_ancestors(map_idx)
+        .into_iter()
+        .map(|idx| dag.oid(idx).to_owned())
+        .collect();
+    let commits = (0..dag.len())
+        .map(|idx| CommitNode {
+            idx,
+            oid: dag.oid(idx).to_owned(),
+            parents: dag.parents(idx).to_vec(),
+            subject: subjects.get(idx).cloned().unwrap_or_default(),
+        })
+        .collect();
+    let culprit_found = matches!(status, BisectStatus::Converged);
+    let summary = engine.summary();
+    BisectReport {
+        schema_version: 1,
+        status,
+        good_oid: dag.oid(0).to_owned(),
+        bad_oid: dag.oid(dag.len() - 1).to_owned(),
+        prior: engine.prior(),
+        stress,
+        jobs,
+        total_runs,
+        culprit_idx: culprit_found.then_some(map_idx),
+        culprit_oid: culprit_found.then(|| dag.oid(map_idx).to_owned()),
+        culprit_probability: map_prob,
+        final_entropy_bits: engine.entropy_bits(),
+        ambiguous_skipped_oids,
+        top_credible,
+        commits,
+        trials,
+        fault_model: Some(engine.config().model),
+        multi_fault: Some(summary),
     }
 }
 

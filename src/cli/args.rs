@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand};
 
-use crate::math::PriorConfig;
+use crate::math::{FaultModel, PriorConfig};
 use crate::runner::StressMode;
 
 /// Bayesian git bisect and schedule-perturbation runner for intermittent test failures.
@@ -85,6 +85,9 @@ pub struct RunArgs {
     /// Optional pre-culprit background noise prior `alpha0,beta0` (e.g. `0.5,50.0`).
     #[arg(long, value_parser = parse_noise_prior)]
     pub noise_prior: Option<(f64, f64)>,
+    /// Fault model (`single`, `two-fault`, `fix-and-regress`, `auto`).
+    #[arg(long, default_value = "single")]
+    pub model: FaultModel,
     /// Number of parallel ephemeral detached git worktrees.
     #[arg(long, default_value_t = 1, value_parser = parse_jobs)]
     pub jobs: usize,
@@ -121,6 +124,9 @@ pub struct ReplayLogArgs {
     /// Optional override for background noise prior `alpha0,beta0`.
     #[arg(long, value_parser = parse_noise_prior)]
     pub noise_prior: Option<(f64, f64)>,
+    /// Optional override for fault model (`single`, `two-fault`, `fix-and-regress`, `auto`).
+    #[arg(long)]
+    pub model: Option<FaultModel>,
     /// Optional path to write the replayed JSON audit report.
     #[arg(long)]
     pub json_out: Option<PathBuf>,

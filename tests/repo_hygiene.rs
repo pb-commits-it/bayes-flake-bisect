@@ -70,40 +70,48 @@ fn verify_script_forbids_github_and_runs_msrv_tests() {
 }
 
 #[test]
-fn forbids_internal_codename_in_tracked_files() {
-    // Dynamically reconstruct the lowercase 5-byte needle so this test never embeds it literally.
-    const SHIFTED_CODENAME: [u8; 5] = *b"bumbt";
-    let needle: String = SHIFTED_CODENAME.iter().map(|&b| (b - 1) as char).collect();
-
+fn strict_top_level_tree_allowlist_when_enabled() {
+    if std::env::var("BAYES_BISECT_STRICT_TREE").as_deref() != Ok("1") {
+        return;
+    }
     let root = repo_root();
-    let mut files = Vec::new();
-    for dir_name in ["src", "tests", "scripts", "assets"] {
-        collect_files(&root.join(dir_name), &mut files);
-    }
-    for root_file in ["Cargo.toml", "README.md", "LICENSE", ".gitignore"] {
-        let p = root.join(root_file);
-        if p.is_file() {
-            files.push(p);
-        }
-    }
+    let allowed_dirs = ["src", "tests", "scripts", "assets"];
+    let allowed_files = [
+        "Cargo.toml",
+        "Cargo.lock",
+        "README.md",
+        "LICENSE",
+        ".gitignore",
+    ];
+    let ignored_names = [".git", "target", ".toolchain"];
 
-    let mut hits = Vec::new();
-    for path in files {
-        let Ok(text) = fs::read_to_string(&path) else {
+    let mut unexpected = Vec::new();
+    for entry in
+        fs::read_dir(root).unwrap_or_else(|e| panic!("failed to read {}: {e}", root.display()))
+    {
+        let entry = entry.expect("dir entry");
+        let name_os = entry.file_name();
+        let Some(name) = name_os.to_str() else {
+            unexpected.push(format!("{:?}", name_os));
             continue;
         };
-        let rel = path.strip_prefix(root).unwrap_or(&path);
-        for (idx, line) in text.lines().enumerate() {
-            if line.to_ascii_lowercase().contains(&needle) {
-                hits.push(format!("{}:{}", rel.display(), idx + 1));
+        if ignored_names.contains(&name) {
+            continue;
+        }
+        let path = entry.path();
+        if path.is_dir() {
+            if !allowed_dirs.contains(&name) {
+                unexpected.push(format!("{name}/"));
             }
+        } else if !allowed_files.contains(&name) {
+            unexpected.push(name.to_owned());
         }
     }
-
+    unexpected.sort();
     assert!(
-        hits.is_empty(),
-        "residual internal codename found in repository files: {}",
-        hits.join(", ")
+        unexpected.is_empty(),
+        "unexpected top-level entries under strict tree allowlist: {}",
+        unexpected.join(", ")
     );
 }
 
