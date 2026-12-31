@@ -11,7 +11,10 @@ pub mod prior;
 pub mod scheduler;
 pub mod selector;
 
-pub use beta_cdf::{beta_cdf, beta_prob_gt, beta_quantile, BetaError};
+pub use beta_cdf::{
+    beta_cdf, beta_credible_interval, beta_prob_diff_exceeds, beta_prob_exceeds, beta_prob_gt,
+    beta_quantile, BetaError,
+};
 pub use dag_model::{CommitDag, DagError};
 pub use lgamma::{ln_beta, ln_gamma};
 pub use multi_fault::{

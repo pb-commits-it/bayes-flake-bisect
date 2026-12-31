@@ -14,6 +14,8 @@ use crate::runner::RunOutcome;
 
 use super::args::ReplayLogArgs;
 use super::display::{print_summary, render_sparkline};
+use super::drift::evaluate_inline_drift_gate;
+use super::export::{write_junit_xml, write_posterior_curve_json, write_sarif_json};
 use super::journal::{looks_like_journal, parse_and_verify_bytes};
 use super::report::{
     build_multi_fault_report, build_report, status_exit_code, validate_report_schema,
@@ -94,7 +96,7 @@ pub fn execute_replay(args: &ReplayLogArgs) -> ExitCode {
         }
     };
 
-    let mut report = if effective_model == FaultModel::Single {
+    let (mut report, posterior_vec) = if effective_model == FaultModel::Single {
         let mut engine = match PosteriorEngine::new(dag, prior) {
             Ok(e) => e,
             Err(e) => {
@@ -166,7 +168,7 @@ pub fn execute_replay(args: &ReplayLogArgs) -> ExitCode {
             candidate_runs,
             spark
         );
-        build_report(
+        let r = build_report(
             &engine,
             &subjects,
             status,
@@ -174,7 +176,8 @@ pub fn execute_replay(args: &ReplayLogArgs) -> ExitCode {
             saved.jobs,
             candidate_runs,
             replayed_trials,
-        )
+        );
+        (r, engine.posterior_distribution().to_vec())
     } else {
         let mut engine =
             match MultiFaultEngine::new(dag, MultiFaultConfig::new(effective_model, prior)) {
@@ -249,7 +252,7 @@ pub fn execute_replay(args: &ReplayLogArgs) -> ExitCode {
             effective_model,
             spark
         );
-        build_multi_fault_report(
+        let r = build_multi_fault_report(
             &engine,
             &subjects,
             status,
@@ -257,7 +260,8 @@ pub fn execute_replay(args: &ReplayLogArgs) -> ExitCode {
             saved.jobs,
             candidate_runs,
             replayed_trials,
-        )
+        );
+        (r, engine.posterior_distribution().to_vec())
     };
 
     report.session_id = saved.session_id;
@@ -272,11 +276,59 @@ pub fn execute_replay(args: &ReplayLogArgs) -> ExitCode {
         println!("journal_head_hash={head}");
     }
 
+    let drift = if report.status == BisectStatus::Converged {
+        if let Some(max_rate) = args.drift_max_rate {
+            match evaluate_inline_drift_gate(&report, max_rate, args.drift_confidence) {
+                Ok(d) => {
+                    println!(
+                        "  drift-gate: {} (P(p1 > {:.4}) = {:.6}, threshold {:.4})",
+                        d.verdict, max_rate, d.breach_probability, d.gate_confidence
+                    );
+                    Some(d)
+                }
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return ExitCode::from(1);
+                }
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
     if let Some(path) = &args.json_out {
         if let Err(e) = write_report_json(path, &report) {
             eprintln!("error: {e}");
             return ExitCode::from(1);
         }
     }
-    status_exit_code(report.status)
+    if let Some(path) = &args.junit_out {
+        if let Err(e) = write_junit_xml(path, &report, drift.as_ref()) {
+            eprintln!("error: {e}");
+            return ExitCode::from(1);
+        }
+    }
+    if let Some(path) = &args.sarif_out {
+        if let Err(e) = write_sarif_json(path, &report, drift.as_ref()) {
+            eprintln!("error: {e}");
+            return ExitCode::from(1);
+        }
+    }
+    if let Some(path) = &args.posterior_curve_out {
+        if let Err(e) = write_posterior_curve_json(path, &report, &posterior_vec) {
+            eprintln!("error: {e}");
+            return ExitCode::from(1);
+        }
+    }
+
+    if report.status != BisectStatus::Converged {
+        return status_exit_code(report.status);
+    }
+    if drift.as_ref().is_some_and(|d| d.breached) {
+        ExitCode::from(4)
+    } else {
+        ExitCode::SUCCESS
+    }
 }

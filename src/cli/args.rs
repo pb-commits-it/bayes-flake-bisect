@@ -2,8 +2,9 @@
 
 use std::path::PathBuf;
 
-use clap::{Args, Parser, Subcommand};
+use clap::{ArgGroup, Args, Parser, Subcommand};
 
+use crate::cli::drift::DriftScope;
 use crate::math::{DispatchMode, FaultModel, PriorConfig, SchedulerKind};
 use crate::runner::StressMode;
 
@@ -21,8 +22,10 @@ pub enum Commands {
     Run(RunArgs),
     /// Run reproducible Monte-Carlo benchmarks comparing Bayesian bisection against repeat-N.
     Bench(BenchArgs),
-    /// Reconstruct and verify posterior inference offline from a saved `--json-out` audit report.
+    /// Reconstruct and verify posterior inference offline from a saved JSON report or JSONL journal.
     ReplayLog(ReplayLogArgs),
+    /// Evaluate an exact 1-sample or 2-sample Bayesian CI failure-rate drift gate (exit 0 pass, 4 breached).
+    DriftGate(DriftGateArgs),
 }
 
 #[derive(Args, Debug)]
@@ -118,6 +121,21 @@ pub struct RunArgs {
     /// Optional output path for the structured JSON audit report.
     #[arg(long)]
     pub json_out: Option<PathBuf>,
+    /// Optional output path for strict XML 1.0 JUnit test report.
+    #[arg(long)]
+    pub junit_out: Option<PathBuf>,
+    /// Optional output path for OASIS SARIF 2.1.0 report.
+    #[arg(long)]
+    pub sarif_out: Option<PathBuf>,
+    /// Optional output path for per-commit posterior curve and 95% Beta CI JSON.
+    #[arg(long)]
+    pub posterior_curve_out: Option<PathBuf>,
+    /// Optional inline CI failure-rate ceiling in `(0, 1)`; exits 4 if breached on convergence.
+    #[arg(long, value_parser = parse_rate)]
+    pub drift_max_rate: Option<f64>,
+    /// Posterior exceedance confidence threshold for `--drift-max-rate` in `(0, 1)`.
+    #[arg(long, default_value_t = 0.95, value_parser = parse_confidence_open)]
+    pub drift_confidence: f64,
     /// Create a new crash-safe hash-chained JSONL session journal at this path.
     #[arg(long, conflicts_with = "resume")]
     pub journal: Option<PathBuf>,
@@ -160,6 +178,66 @@ pub struct ReplayLogArgs {
     /// Optional path to write the replayed JSON audit report.
     #[arg(long)]
     pub json_out: Option<PathBuf>,
+    /// Optional output path for strict XML 1.0 JUnit test report.
+    #[arg(long)]
+    pub junit_out: Option<PathBuf>,
+    /// Optional output path for OASIS SARIF 2.1.0 report.
+    #[arg(long)]
+    pub sarif_out: Option<PathBuf>,
+    /// Optional output path for per-commit posterior curve and 95% Beta CI JSON.
+    #[arg(long)]
+    pub posterior_curve_out: Option<PathBuf>,
+    /// Optional inline CI failure-rate ceiling in `(0, 1)`; exits 4 if breached on convergence.
+    #[arg(long, value_parser = parse_rate)]
+    pub drift_max_rate: Option<f64>,
+    /// Posterior exceedance confidence threshold for `--drift-max-rate` in `(0, 1)`.
+    #[arg(long, default_value_t = 0.95, value_parser = parse_confidence_open)]
+    pub drift_confidence: f64,
+}
+
+#[derive(Args, Debug)]
+#[command(group(
+    ArgGroup::new("baseline")
+        .required(true)
+        .args(["baseline_rate", "baseline_report"])
+))]
+pub struct DriftGateArgs {
+    /// Path to the current JSON audit report or JSONL journal.
+    #[arg(long)]
+    pub report: PathBuf,
+    /// Fixed baseline failure rate in `[0, 1)` for 1-sample drift gate.
+    #[arg(long, allow_hyphen_values = true, value_parser = parse_nonneg_unit)]
+    pub baseline_rate: Option<f64>,
+    /// Path to a baseline JSON audit report or JSONL journal for exact 2-sample drift gate.
+    #[arg(long)]
+    pub baseline_report: Option<PathBuf>,
+    /// Maximum allowed failure-rate increase in `[0, 1)` (default `0.02`).
+    #[arg(long, default_value_t = 0.02, allow_hyphen_values = true, value_parser = parse_nonneg_unit)]
+    pub max_delta: f64,
+    /// Posterior breach probability threshold in `(0, 1)` (default `0.95`).
+    #[arg(long, default_value_t = 0.95, value_parser = parse_confidence_open)]
+    pub gate_confidence: f64,
+    /// Observation pooling scope (`culprit` or `all-candidates`).
+    #[arg(long, default_value = "culprit")]
+    pub scope: DriftScope,
+    /// Permit evaluating an unconverged report when paired with `--scope all-candidates`.
+    #[arg(long, default_value_t = false)]
+    pub allow_unconverged: bool,
+    /// Beta prior alpha for drift-gate rate posteriors (default `1.0`).
+    #[arg(long, default_value_t = 1.0)]
+    pub prior_alpha: f64,
+    /// Beta prior beta for drift-gate rate posteriors (default `1.0`).
+    #[arg(long, default_value_t = 1.0)]
+    pub prior_beta: f64,
+    /// Optional output path for structured JSON drift report.
+    #[arg(long)]
+    pub json_out: Option<PathBuf>,
+    /// Optional output path for strict XML 1.0 JUnit report including drift result.
+    #[arg(long)]
+    pub junit_out: Option<PathBuf>,
+    /// Optional output path for OASIS SARIF 2.1.0 report including drift result.
+    #[arg(long)]
+    pub sarif_out: Option<PathBuf>,
 }
 
 impl RunArgs {
@@ -262,6 +340,32 @@ fn parse_unit_interval(raw: &str) -> Result<f64, String> {
     if !val.is_finite() || !(0.0..=1.0).contains(&val) {
         return Err(format!(
             "--min-batch-efficiency must be within [0.0, 1.0], got {val}"
+        ));
+    }
+    Ok(val)
+}
+
+fn parse_nonneg_unit(raw: &str) -> Result<f64, String> {
+    let trimmed = raw.trim();
+    let val: f64 = trimmed
+        .parse()
+        .map_err(|_| format!("invalid probability/delta value: {trimmed:?}"))?;
+    if !val.is_finite() || !(0.0..1.0).contains(&val) {
+        return Err(format!(
+            "value must be finite and within [0.0, 1.0), got {val}"
+        ));
+    }
+    Ok(val)
+}
+
+fn parse_confidence_open(raw: &str) -> Result<f64, String> {
+    let trimmed = raw.trim();
+    let val: f64 = trimmed
+        .parse()
+        .map_err(|_| format!("invalid confidence value: {trimmed:?}"))?;
+    if !val.is_finite() || val <= 0.0 || val >= 1.0 {
+        return Err(format!(
+            "confidence must be finite and strictly in (0.0, 1.0), got {val}"
         ));
     }
     Ok(val)

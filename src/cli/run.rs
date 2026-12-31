@@ -21,6 +21,8 @@ use super::dispatcher::{
     build_probe_env, execute_async_bisect, execute_wave_bisect, DispatchOutcome,
 };
 use super::display::{print_step_line_dist, print_summary};
+use super::drift::evaluate_inline_drift_gate;
+use super::export::{write_junit_xml, write_posterior_curve_json, write_sarif_json};
 use super::journal::{
     dag_fingerprint, generate_session_id, validate_resume_header_match, JournalHeader,
     JournalSummary, JournalWriter,
@@ -360,6 +362,7 @@ pub fn execute_run(args: &RunArgs) -> ExitCode {
                 | BisectStatus::AllUntestable
         ) {
             let mut w = writer;
+            let posterior_vec = engine.posterior_distribution().to_vec();
             let report = finalize_with_journal(
                 &engine,
                 &subjects,
@@ -372,7 +375,7 @@ pub fn execute_run(args: &RunArgs) -> ExitCode {
                 Some(&mut w),
                 true,
             );
-            return emit_final_report(args, report);
+            return emit_final_report(args, report, &posterior_vec);
         }
 
         journal_writer = Some(writer);
@@ -403,6 +406,7 @@ pub fn execute_run(args: &RunArgs) -> ExitCode {
     }
 
     if let Some(term_status) = pre_existing_terminal {
+        let posterior_vec = engine.posterior_distribution().to_vec();
         let report = finalize_with_journal(
             &engine,
             &subjects,
@@ -415,7 +419,7 @@ pub fn execute_run(args: &RunArgs) -> ExitCode {
             journal_writer.as_mut(),
             false,
         );
-        return emit_final_report(args, report);
+        return emit_final_report(args, report, &posterior_vec);
     }
 
     let pool = match WorktreePool::new(&repo_root, args.jobs, &bad_oid) {
@@ -487,6 +491,7 @@ pub fn execute_run(args: &RunArgs) -> ExitCode {
     }
 
     drop(pool);
+    let posterior_vec = engine.posterior_distribution().to_vec();
     let report = finalize_with_journal(
         &engine,
         &subjects,
@@ -499,7 +504,7 @@ pub fn execute_run(args: &RunArgs) -> ExitCode {
         journal_writer.as_mut(),
         true,
     );
-    emit_final_report(args, report)
+    emit_final_report(args, report, &posterior_vec)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -542,7 +547,11 @@ fn finalize_with_journal(
     Ok(report)
 }
 
-fn emit_final_report(args: &RunArgs, report_res: Result<BisectReport, String>) -> ExitCode {
+fn emit_final_report(
+    args: &RunArgs,
+    report_res: Result<BisectReport, String>,
+    posterior: &[f64],
+) -> ExitCode {
     let report = match report_res {
         Ok(r) => r,
         Err(e) => {
@@ -554,13 +563,63 @@ fn emit_final_report(args: &RunArgs, report_res: Result<BisectReport, String>) -
     if let Some(head) = &report.journal_head_hash {
         println!("journal_head_hash={head}");
     }
+
+    // Inline drift gate is evaluated strictly on Converged sessions (precedence: 1 > 128+sig > 3 > 125 > 2 > 4 > 0).
+    let drift = if report.status == BisectStatus::Converged {
+        if let Some(max_rate) = args.drift_max_rate {
+            match evaluate_inline_drift_gate(&report, max_rate, args.drift_confidence) {
+                Ok(d) => {
+                    println!(
+                        "  drift-gate: {} (P(p1 > {:.4}) = {:.6}, threshold {:.4})",
+                        d.verdict, max_rate, d.breach_probability, d.gate_confidence
+                    );
+                    Some(d)
+                }
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return ExitCode::from(1);
+                }
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
     if let Some(path) = &args.json_out {
         if let Err(e) = write_report_json(path, &report) {
             eprintln!("error: {e}");
             return ExitCode::from(1);
         }
     }
-    status_exit_code(report.status)
+    if let Some(path) = &args.junit_out {
+        if let Err(e) = write_junit_xml(path, &report, drift.as_ref()) {
+            eprintln!("error: {e}");
+            return ExitCode::from(1);
+        }
+    }
+    if let Some(path) = &args.sarif_out {
+        if let Err(e) = write_sarif_json(path, &report, drift.as_ref()) {
+            eprintln!("error: {e}");
+            return ExitCode::from(1);
+        }
+    }
+    if let Some(path) = &args.posterior_curve_out {
+        if let Err(e) = write_posterior_curve_json(path, &report, posterior) {
+            eprintln!("error: {e}");
+            return ExitCode::from(1);
+        }
+    }
+
+    if report.status != BisectStatus::Converged {
+        return status_exit_code(report.status);
+    }
+    if drift.as_ref().is_some_and(|d| d.breached) {
+        ExitCode::from(4)
+    } else {
+        ExitCode::SUCCESS
+    }
 }
 
 fn setup_inputs(

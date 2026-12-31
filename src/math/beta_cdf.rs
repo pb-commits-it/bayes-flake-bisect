@@ -366,6 +366,65 @@ pub fn beta_prob_gt(a1: f64, b1: f64, a0: f64, b0: f64) -> Result<f64, BetaError
     beta_prob_diff_nonneg(a1, b1, a0, b0, 0.0)
 }
 
+/// Computes the exact equal-tailed `level` credible interval `(lo, hi)` for $\text{Beta}(a, b)$,
+/// where `level` lies strictly inside `(0.0, 1.0)` (e.g., `0.95`).
+pub fn beta_credible_interval(a: f64, b: f64, level: f64) -> Result<(f64, f64), BetaError> {
+    validate_shapes(a, b)?;
+    if !level.is_finite() || level <= 0.0 || level >= 1.0 {
+        return Err(BetaError::InvalidProbability);
+    }
+    let tail = 0.5 * (1.0 - level);
+    let lo = beta_quantile(tail, a, b)?;
+    let hi = beta_quantile(1.0 - tail, a, b)?;
+    Ok((lo, hi))
+}
+
+/// Computes exact one-sample exceedance probability $P(p_1 > \text{threshold})$ for
+/// $p_1 \sim \text{Beta}(a_1, b_1)$.
+pub fn beta_prob_exceeds(a1: f64, b1: f64, threshold: f64) -> Result<f64, BetaError> {
+    validate_shapes(a1, b1)?;
+    if !threshold.is_finite() {
+        return Err(BetaError::InvalidX);
+    }
+    if threshold <= 0.0 {
+        return Ok(1.0);
+    }
+    if threshold >= 1.0 {
+        return Ok(0.0);
+    }
+    if threshold > 0.5 {
+        // Exact reflection 1 - I_t(a, b) = I_{1 - t}(b, a) avoids cancellation near 1.
+        beta_cdf(1.0 - threshold, b1, a1)
+    } else {
+        let cdf = beta_cdf(threshold, a1, b1)?;
+        Ok((1.0 - cdf).clamp(0.0, 1.0))
+    }
+}
+
+/// Computes exact two-sample drift probability $P(p_1 - p_0 > \Delta)$ for independent
+/// $p_1 \sim \text{Beta}(a_1, b_1)$ and $p_0 \sim \text{Beta}(a_0, b_0)$ with $\Delta \in (-1, 1)$
+/// via symmetric narrower-posterior split-panel 64-point Gauss-Legendre quadrature.
+pub fn beta_prob_diff_exceeds(
+    a1: f64,
+    b1: f64,
+    a0: f64,
+    b0: f64,
+    delta: f64,
+) -> Result<f64, BetaError> {
+    validate_shapes(a1, b1)?;
+    validate_shapes(a0, b0)?;
+    if !delta.is_finite() || delta <= -1.0 || delta >= 1.0 {
+        return Err(BetaError::InvalidDelta);
+    }
+    if delta >= 0.0 {
+        beta_prob_diff_nonneg(a1, b1, a0, b0, delta)
+    } else {
+        // Exact symmetry for negative delta: P(p1 - p0 > -d) = 1 - P(p0 - p1 > d).
+        let comp = beta_prob_diff_nonneg(a0, b0, a1, b1, -delta)?;
+        Ok((1.0 - comp).clamp(0.0, 1.0))
+    }
+}
+
 /// Internal symmetric narrower-posterior split-panel integrator for $P(p_1 - p_0 > \Delta)$
 /// with $\Delta \in [0, 1)$.
 pub(crate) fn beta_prob_diff_nonneg(
