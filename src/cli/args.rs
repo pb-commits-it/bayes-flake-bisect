@@ -26,6 +26,8 @@ pub enum Commands {
     ReplayLog(ReplayLogArgs),
     /// Evaluate an exact 1-sample or 2-sample Bayesian CI failure-rate drift gate (exit 0 pass, 4 breached).
     DriftGate(DriftGateArgs),
+    /// Run reproducible fixed-budget Monte-Carlo calibration and multi-fault confusion diagnostics.
+    Calibrate(CalibrateArgs),
 }
 
 #[derive(Args, Debug)]
@@ -238,6 +240,49 @@ pub struct DriftGateArgs {
     /// Optional output path for OASIS SARIF 2.1.0 report including drift result.
     #[arg(long)]
     pub sarif_out: Option<PathBuf>,
+}
+
+#[derive(Args, Debug)]
+pub struct CalibrateArgs {
+    /// Number of candidate commits in simulated linear histories.
+    #[arg(long, default_value_t = 100, value_parser = parse_commits)]
+    pub commits: usize,
+    /// Number of Monte-Carlo trials for prior-predictive calibration.
+    #[arg(long, default_value_t = 200, value_parser = parse_trials)]
+    pub trials: usize,
+    /// Deterministic PRNG seed.
+    #[arg(long, default_value_t = 20261221)]
+    pub seed: u64,
+    /// Posterior confidence stopping threshold.
+    #[arg(long, default_value_t = 0.995)]
+    pub confidence: f64,
+    /// Beta prior alpha for post-culprit failure rate p_1.
+    #[arg(long, default_value_t = 1.0)]
+    pub prior_alpha: f64,
+    /// Beta prior beta for post-culprit failure rate p_1.
+    #[arg(long, default_value_t = 3.0)]
+    pub prior_beta: f64,
+    /// Comma-separated scenario groups (`all`, `prior-predictive`, `fixed-rates`, `multi-fault`, `parallel`).
+    #[arg(long, default_value = "all", value_delimiter = ',')]
+    pub scenarios: Vec<String>,
+    /// Parallel worker slots for adaptive-vs-modal overshoot calibration.
+    #[arg(long, default_value_t = 4, value_parser = parse_jobs)]
+    pub jobs: usize,
+    /// Primary parallel scheduler label (`adaptive` or `modal`).
+    #[arg(long, default_value = "adaptive")]
+    pub scheduler: SchedulerKind,
+    /// Emit structured JSON calibration output instead of ASCII tables.
+    #[arg(long, default_value_t = false)]
+    pub json: bool,
+    /// Fail closed (exit 1) if prior-predictive fixed-budget ECE exceeds this bound (or is NaN).
+    #[arg(long)]
+    pub assert_max_ece: Option<f64>,
+    /// Fail closed (exit 1) if prior-predictive false-ID rate exceeds this bound (or is NaN).
+    #[arg(long)]
+    pub assert_max_false_id: Option<f64>,
+    /// Fail closed (exit 1) if core 3-scenario multi-fault accuracy falls below this bound (or is NaN).
+    #[arg(long)]
+    pub assert_min_model_accuracy: Option<f64>,
 }
 
 impl RunArgs {

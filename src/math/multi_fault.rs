@@ -587,6 +587,11 @@ impl MultiFaultEngine {
         (self.bma_map_idx, self.bma_map_class_prob)
     }
     pub fn is_converged(&self) -> bool {
+        let candidate_obs =
+            (self.total_fails + self.total_passes).saturating_sub(self.fails[0] + self.passes[0]);
+        if self.untestable_count > 0 && candidate_obs == 0 {
+            return false;
+        }
         self.stopping_prob >= self.config.prior.confidence_stop
     }
     pub fn verdict(&self) -> ModelVerdict {
@@ -2113,20 +2118,22 @@ impl MultiFaultEngine {
         let n = self.dag.len();
         let m = self.dag.num_candidates();
 
-        // Stateless coarse screening for unprobed FixAndRegress regimes when FixAndRegress
-        // is active on a linear chain and has no identifiable hypotheses yet:
-        //   (a) check interior quartile anchors left of first_fail to uncover an earlier fault island,
-        //   (b) check interior quartile anchors strictly between first_fail and last_fail to uncover
-        //       a clean fix gap when an earlier failure was hit before the gap was tested.
-        let fr_screening_active = self.fix_regress_applicable
+        // Stateless coarse screening and gap confirmation for FixAndRegress on linear chains:
+        //   (a) before any fail->pass->fail pattern is seen, check interior anchors left of
+        //       first_fail and between first_fail..last_fail (up to 2 probes each),
+        //   (b) once a candidate clean gap (fails == 0, passes >= 1) exists between first_fail
+        //       and last_fail, confirm the strongest candidate gap commit up to 8 total gap
+        //       passes so FixAndRegress either decisively clears the Occam penalty or gets
+        //       falsified by an observed failure inside the gap.
+        let fr_active = self.fix_regress_applicable
             && matches!(
                 self.config.model,
                 FaultModel::Auto | FaultModel::FixAndRegress
             )
-            && self.fix_regress_entries.is_empty()
-            && self.max_multi_log_bf() < self.config.bf_threshold;
+            && self.dag.is_linear()
+            && self.log_bf_vs_single(FaultModel::FixAndRegress) < self.config.bf_threshold;
 
-        if fr_screening_active && self.dag.is_linear() {
+        if fr_active {
             let first_fail = (1..=m).find(|&c| self.fails[c] > 0);
             let last_fail = (1..=m).rev().find(|&c| self.fails[c] > 0);
             let tot_cand_obs: u64 = (1..=m).map(|c| self.fails[c] + self.passes[c]).sum();
@@ -2136,12 +2143,32 @@ impl MultiFaultEngine {
                 4
             };
             if let (Some(ff), Some(lf)) = (first_fail, last_fail) {
-                if tot_cand_obs >= min_obs_before_screen {
-                    let mut anchors = Vec::with_capacity(6);
+                if !self.fix_regress_entries.is_empty() && lf >= ff + 2 {
+                    let mut total_gap_passes = 0u64;
+                    let mut best_gap: Option<(usize, u64)> = None;
+                    for g in (ff + 1)..lf {
+                        if !self.untestable[g] && self.fails[g] == 0 && self.passes[g] > 0 {
+                            total_gap_passes += self.passes[g];
+                            if best_gap.is_none_or(|(_, bp)| self.passes[g] > bp) {
+                                best_gap = Some((g, self.passes[g]));
+                            }
+                        }
+                    }
+                    if total_gap_passes < 8 {
+                        if let Some((g, _)) = best_gap {
+                            let p_fail = self.predictive_fail_prob_at(g);
+                            return Some((g, 0.25, p_fail));
+                        }
+                    }
+                } else if self.fix_regress_entries.is_empty()
+                    && self.max_multi_log_bf() < self.config.bf_threshold
+                    && tot_cand_obs >= min_obs_before_screen
+                {
+                    let mut anchors = Vec::with_capacity(7);
                     if ff >= 4 {
                         let span_hi = ff - 2;
-                        for k in [1usize, 2, 3] {
-                            let a = ((k * (span_hi + 1)) / 4).clamp(1, span_hi);
+                        for k in [1usize, 2, 3, 4] {
+                            let a = ((k * (span_hi + 1)) / 5).clamp(1, span_hi);
                             if !self.untestable[a] && !anchors.contains(&a) {
                                 anchors.push(a);
                             }

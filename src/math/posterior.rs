@@ -210,6 +210,11 @@ impl PosteriorEngine {
         (self.map_idx, self.map_class_prob)
     }
     pub fn is_converged(&self) -> bool {
+        let candidate_obs =
+            (self.total_fails + self.total_passes).saturating_sub(self.fails[0] + self.passes[0]);
+        if self.untestable_count > 0 && candidate_obs == 0 {
+            return false;
+        }
         self.map_class_prob >= self.prior.confidence_stop
     }
     pub fn is_untestable(&self, idx: usize) -> bool {
