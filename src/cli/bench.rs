@@ -5,7 +5,7 @@ use std::process::ExitCode;
 use crate::math::PriorConfig;
 
 use super::args::BenchArgs;
-use super::bench_sim::{run_bench_suite, BenchSuiteReport};
+use super::bench_sim::{run_bench_suite_with_parallel, BenchSuiteReport};
 use super::waterfall::emit_waterfall_plates;
 
 const MAX_BENCH_RATES: usize = 32;
@@ -29,7 +29,15 @@ pub fn execute_bench(args: &BenchArgs) -> ExitCode {
         return ExitCode::from(1);
     }
 
-    let report = run_bench_suite(args.commits, &args.rates, args.trials, args.seed, prior);
+    let report = run_bench_suite_with_parallel(
+        args.commits,
+        &args.rates,
+        args.trials,
+        args.seed,
+        prior,
+        args.jobs,
+        args.scheduler,
+    );
 
     if let Some(dir) = &args.emit_waterfall_dir {
         if let Err(e) = emit_waterfall_plates(dir, &report) {
@@ -63,10 +71,17 @@ pub fn execute_bench(args: &BenchArgs) -> ExitCode {
 }
 
 fn print_table(r: &BenchSuiteReport) {
-    println!(
-        "bayes-bisect Monte-Carlo benchmark | M={} commits | trials={}/rate | seed={} | conf={:.3} | Beta({:.1},{:.1})",
-        r.commits, r.trials_per_rate, r.seed, r.confidence, r.prior_alpha, r.prior_beta
-    );
+    if let (Some(jobs), Some(sched)) = (r.jobs, r.scheduler) {
+        println!(
+            "bayes-bisect Monte-Carlo benchmark | M={} commits | trials={}/rate | seed={} | jobs={} ({}) | conf={:.3} | Beta({:.1},{:.1})",
+            r.commits, r.trials_per_rate, r.seed, jobs, sched, r.confidence, r.prior_alpha, r.prior_beta
+        );
+    } else {
+        println!(
+            "bayes-bisect Monte-Carlo benchmark | M={} commits | trials={}/rate | seed={} | conf={:.3} | Beta({:.1},{:.1})",
+            r.commits, r.trials_per_rate, r.seed, r.confidence, r.prior_alpha, r.prior_beta
+        );
+    }
     println!(
         "{:>7} {:>5} {:>5} {:>7} {:>18} {:>7} {:>8} {:>7} {:>8} {:>7} {:>8} {:>8}",
         "p",
@@ -120,4 +135,21 @@ fn print_table(r: &BenchSuiteReport) {
         r.max_bayes_false_id_rate * 100.0,
         r.max_fixed_es_false_id_rate * 100.0
     );
+    if let (Some(jobs), Some(sched)) = (r.jobs, r.scheduler) {
+        let mean_waves: f64 = r
+            .rates
+            .iter()
+            .filter_map(|x| x.bayes_mean_waves)
+            .sum::<f64>()
+            / (r.rates.len().max(1) as f64);
+        let mean_over: f64 = r
+            .rates
+            .iter()
+            .filter_map(|x| x.bayes_overshoot_ratio)
+            .sum::<f64>()
+            / (r.rates.len().max(1) as f64);
+        println!(
+            "Parallel summary (jobs={jobs}, scheduler={sched}): avg waves={mean_waves:.1} | avg overshoot vs sequential={mean_over:.3}x"
+        );
+    }
 }

@@ -6,6 +6,7 @@ use std::io::Read;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -42,6 +43,14 @@ impl Default for RunConfig {
     }
 }
 
+/// Optional per-invocation execution controls (preserving [`RunConfig`]'s `Copy` layout).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RunExecOptions<'a> {
+    pub extra_env: &'a [(String, String)],
+    pub jitter_seed: Option<u64>,
+    pub cancel: Option<&'a AtomicBool>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum RunOutcome {
@@ -51,6 +60,8 @@ pub enum RunOutcome {
     Skip,
     Timeout,
     Interrupted,
+    /// Cancelled early after another worker achieved convergence or stopped the session.
+    Cancelled,
 }
 
 #[derive(Clone, Debug)]
@@ -145,6 +156,20 @@ pub fn run_command_in_dir(
     args: &[String],
     config: &RunConfig,
 ) -> Result<RunResult, RunError> {
+    run_command_in_dir_with_options(work_dir, program, args, config, &RunExecOptions::default())
+}
+
+/// Executes `program` with `args` inside `work_dir` with optional extra environment variables,
+/// deterministic jitter seeding, and cooperative early-stop cancellation.
+///
+/// Process-wide termination signals (`is_interrupted()`) always take precedence over `cancel`.
+pub fn run_command_in_dir_with_options(
+    work_dir: &Path,
+    program: &str,
+    args: &[String],
+    config: &RunConfig,
+    opts: &RunExecOptions<'_>,
+) -> Result<RunResult, RunError> {
     if program.is_empty() {
         return Err(RunError::EmptyCommand);
     }
@@ -152,6 +177,16 @@ pub fn run_command_in_dir(
     if is_interrupted() {
         return Ok(RunResult {
             outcome: RunOutcome::Interrupted,
+            exit_code: None,
+            timed_out: false,
+            duration_ms: 0,
+            stdout: String::new(),
+            stderr: String::new(),
+        });
+    }
+    if opts.cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+        return Ok(RunResult {
+            outcome: RunOutcome::Cancelled,
             exit_code: None,
             timed_out: false,
             duration_ms: 0,
@@ -169,6 +204,9 @@ pub fn run_command_in_dir(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     scrub_git_env(&mut cmd);
+    for (k, v) in opts.extra_env {
+        cmd.env(k, v);
+    }
     #[cfg(unix)]
     {
         cmd.process_group(0);
@@ -181,7 +219,8 @@ pub fn run_command_in_dir(
         }
     }
 
-    let _jitter = YieldJitterGuard::start(config.stress, config.core_id as u64 + 1);
+    let jitter_seed = opts.jitter_seed.unwrap_or(config.core_id as u64 + 1);
+    let _jitter = YieldJitterGuard::start(config.stress, jitter_seed);
     let mut child = cmd.spawn()?;
     let pgid = child.id() as i32;
     let out_pipe = child
@@ -194,10 +233,15 @@ pub fn run_command_in_dir(
         .map(|s| CappedPipe::spawn(s, config.max_output_bytes));
 
     let timeout = Duration::from_millis(config.timeout_ms.max(1));
-    let (mut timed_out, mut interrupted) = (false, false);
+    let (mut timed_out, mut interrupted, mut cancelled) = (false, false, false);
     let status = loop {
         if is_interrupted() {
             interrupted = true;
+            kill_process_group(pgid);
+            break child.wait()?;
+        }
+        if opts.cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            cancelled = true;
             kill_process_group(pgid);
             break child.wait()?;
         }
@@ -234,8 +278,10 @@ pub fn run_command_in_dir(
         .map(|p| p.collect_bounded(PIPE_DRAIN_TIMEOUT))
         .unwrap_or_default();
     let exit_code = status.code();
-    let outcome = if interrupted {
+    let outcome = if interrupted || is_interrupted() {
         RunOutcome::Interrupted
+    } else if cancelled {
+        RunOutcome::Cancelled
     } else if timed_out {
         RunOutcome::Timeout
     } else {

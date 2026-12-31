@@ -89,6 +89,7 @@ pub fn print_step_line_dist(trial: &TrialRecord, posterior: &[f64]) {
         crate::runner::RunOutcome::Skip => "SKIP",
         crate::runner::RunOutcome::Timeout => "TIME",
         crate::runner::RunOutcome::Interrupted => "INT ",
+        crate::runner::RunOutcome::Cancelled => "CANC",
     };
     println!(
         "[{:>4}] c#{:<4} {} {:4} ({:>5} ms) | MAP c#{:<4} {:>6.2}% | H={:>5.2}b | {}",

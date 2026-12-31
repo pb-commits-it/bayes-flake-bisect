@@ -118,6 +118,10 @@ pub fn execute_replay(args: &ReplayLogArgs) -> ExitCode {
                     status = BisectStatus::Interrupted;
                     break;
                 }
+                RunOutcome::Cancelled => {
+                    eprintln!("error: unexpected cancelled trial in audit log");
+                    return ExitCode::from(1);
+                }
             };
             match update_res {
                 Ok(()) => {}
@@ -196,6 +200,10 @@ pub fn execute_replay(args: &ReplayLogArgs) -> ExitCode {
                     status = BisectStatus::Interrupted;
                     break;
                 }
+                RunOutcome::Cancelled => {
+                    eprintln!("error: unexpected cancelled trial in audit log");
+                    return ExitCode::from(1);
+                }
             };
             match update_res {
                 Ok(()) => {}
@@ -254,6 +262,10 @@ pub fn execute_replay(args: &ReplayLogArgs) -> ExitCode {
 
     report.session_id = saved.session_id;
     report.journal_head_hash = saved.journal_head_hash;
+    report.seed = saved.seed;
+    report.scheduler = saved.scheduler;
+    report.dispatch = saved.dispatch;
+    report.cancelled_runs = saved.cancelled_runs;
 
     print_summary(&report);
     if let Some(head) = &report.journal_head_hash {

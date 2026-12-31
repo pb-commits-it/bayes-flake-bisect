@@ -15,8 +15,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::git::dag::validate_oid;
 use crate::math::dag_model::{CommitDag, MAX_LINEAR_NODES};
-use crate::math::{FaultModel, MultiFaultSummary, PriorConfig};
-use crate::runner::StressMode;
+use crate::math::{DispatchMode, FaultModel, MultiFaultSummary, PriorConfig, SchedulerKind};
+use crate::runner::{RunOutcome, StressMode};
 
 use super::report::{
     validate_report_schema, BisectReport, BisectStatus, CommitNode, TrialRecord, MAX_REPLAY_TRIALS,
@@ -108,6 +108,12 @@ pub struct JournalHeader {
     pub stress: StressMode,
     pub jobs: usize,
     pub commits: Vec<CommitNode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seed: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scheduler: Option<SchedulerKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dispatch: Option<DispatchMode>,
 }
 
 /// Terminal session summary persisted on completion, exhaustion, contradiction, or interrupt.
@@ -123,6 +129,8 @@ pub struct JournalSummary {
     pub dropped_models: Vec<FaultModel>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub multi_fault: Option<MultiFaultSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cancelled_runs: Option<usize>,
 }
 
 /// Typed body carried inside each fixed-prefix JSONL envelope.
@@ -176,6 +184,10 @@ impl ParsedJournal {
             multi_fault: last.and_then(|s| s.multi_fault.clone()),
             session_id: Some(self.header.session_id),
             journal_head_hash: Some(self.head_hash),
+            seed: self.header.seed,
+            scheduler: self.header.scheduler,
+            dispatch: self.header.dispatch,
+            cancelled_runs: last.and_then(|s| s.cancelled_runs),
         };
         validate_report_schema(&report)?;
         Ok(report)
@@ -446,6 +458,13 @@ pub fn parse_and_verify_bytes(
                 let Some(ref h) = header else {
                     return Err(JournalError::MissingHeader);
                 };
+                if t.outcome == RunOutcome::Cancelled {
+                    return Err(JournalError::InvalidLine {
+                        line: line_no,
+                        reason: "cancelled outcome must never be recorded in journal trials"
+                            .to_owned(),
+                    });
+                }
                 if trials.len() >= MAX_REPLAY_TRIALS {
                     return Err(JournalError::TooManyTrials {
                         count: trials.len() + 1,

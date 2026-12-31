@@ -1,9 +1,11 @@
-//! Deterministic Monte-Carlo simulator comparing Bayesian bisection against `repeat-N` baselines.
+//! Deterministic Monte-Carlo simulator comparing sequential and parallel Bayesian bisection
+//! against `repeat-N` baselines.
 
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
-use crate::math::{PosteriorEngine, PriorConfig};
+use crate::math::scheduler::plan_batch;
+use crate::math::{PosteriorEngine, PriorConfig, SchedulerKind};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RateBenchResult {
@@ -25,6 +27,10 @@ pub struct RateBenchResult {
     pub speedup_vs_fixed_es: f64,
     pub speedup_vs_oracle_es: f64,
     pub speedup_vs_oracle_full: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bayes_mean_waves: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bayes_overshoot_ratio: Option<f64>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -44,6 +50,10 @@ pub struct BenchSuiteReport {
     pub mean_fixed_es_false_id_rate: f64,
     pub max_fixed_es_false_id_rate: f64,
     pub rates: Vec<RateBenchResult>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jobs: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scheduler: Option<SchedulerKind>,
 }
 
 /// Deterministic SplitMix64 PRNG so parallel trial runs are bit-for-bit reproducible.
@@ -156,6 +166,53 @@ fn simulate_bayes(
     (runs, map_idx != culprit)
 }
 
+/// Simulates parallel wave execution with `jobs` workers and the requested [`SchedulerKind`].
+/// Returns `(total_candidate_runs, total_waves, wrong_id)`.
+#[allow(clippy::too_many_arguments)]
+pub fn simulate_bayes_parallel(
+    commits: usize,
+    culprit: usize,
+    rate: f64,
+    prior: PriorConfig,
+    jobs: usize,
+    scheduler: SchedulerKind,
+    min_batch_efficiency: f64,
+    trial_seed: u64,
+    rng: &mut SplitMix64,
+) -> (usize, usize, bool) {
+    let mut engine = PosteriorEngine::linear(commits, prior).expect("valid linear prior");
+    let max_steps = (commits * 8).max(4000);
+    let mut runs = 0usize;
+    let mut waves = 0usize;
+    while !engine.is_converged() && runs < max_steps {
+        waves += 1;
+        let plan = plan_batch(
+            &engine,
+            scheduler,
+            jobs,
+            max_steps - runs,
+            min_batch_efficiency,
+            trial_seed,
+            waves as u64,
+        );
+        if plan.recommendations.is_empty() {
+            break;
+        }
+        // All probes in a parallel wave execute concurrently.
+        let mut outcomes = Vec::with_capacity(plan.recommendations.len());
+        for rec in &plan.recommendations {
+            runs += 1;
+            let failed = rec.commit_idx >= culprit && rng.next_f64() < rate;
+            outcomes.push((rec.commit_idx, failed));
+        }
+        for (idx, failed) in outcomes {
+            let _ = engine.record_observation(idx, failed);
+        }
+    }
+    let (map_idx, _) = engine.map_culprit();
+    (runs, waves, map_idx != culprit)
+}
+
 fn percentile(sorted: &[usize], pct: f64) -> f64 {
     if sorted.is_empty() {
         return 0.0;
@@ -174,16 +231,49 @@ pub fn run_bench_suite(
     seed: u64,
     prior: PriorConfig,
 ) -> BenchSuiteReport {
+    run_bench_suite_with_parallel(
+        commits,
+        rates,
+        trials,
+        seed,
+        prior,
+        1,
+        SchedulerKind::Adaptive,
+    )
+}
+
+pub fn run_bench_suite_with_parallel(
+    commits: usize,
+    rates: &[f64],
+    trials: usize,
+    seed: u64,
+    prior: PriorConfig,
+    jobs: usize,
+    scheduler: SchedulerKind,
+) -> BenchSuiteReport {
     let error_budget = (1.0 - prior.confidence_stop).clamp(1e-6, 0.25);
     let min_rate = rates.iter().copied().fold(f64::INFINITY, f64::min);
     let n_fixed = repeat_n_for_rate(commits, min_rate, error_budget);
+    let is_parallel = jobs > 1;
+
+    struct TrialRow {
+        b_runs: usize,
+        b_wrong: bool,
+        f_runs: usize,
+        f_wrong: bool,
+        oe_runs: usize,
+        oe_wrong: bool,
+        of_runs: usize,
+        b_waves: usize,
+        seq_runs: usize,
+    }
 
     let results: Vec<RateBenchResult> = rates
         .iter()
         .enumerate()
         .map(|(rate_idx, &rate)| {
             let n_oracle = repeat_n_for_rate(commits, rate, error_budget);
-            let trial_rows: Vec<(usize, bool, usize, bool, usize, bool, usize)> = (0..trials)
+            let trial_rows: Vec<TrialRow> = (0..trials)
                 .into_par_iter()
                 .map(|t| {
                     let s = seed
@@ -191,26 +281,55 @@ pub fn run_bench_suite(
                         ^ ((t as u64 + 1).wrapping_mul(0xbf58_476d_1ce4_e5b9));
                     let mut rng = SplitMix64::new(s);
                     let culprit = rng.next_usize_inclusive(1, commits);
-                    let (b_runs, b_wrong) = simulate_bayes(commits, culprit, rate, prior, &mut rng);
+                    let (b_runs, b_waves, b_wrong, seq_runs) = if is_parallel {
+                        let mut seq_rng = rng.clone();
+                        let (sr, _) = simulate_bayes(commits, culprit, rate, prior, &mut seq_rng);
+                        let (pr, pw, pwrong) = simulate_bayes_parallel(
+                            commits, culprit, rate, prior, jobs, scheduler, 0.15, s, &mut rng,
+                        );
+                        (pr, pw, pwrong, sr)
+                    } else {
+                        let (sr, swrong) = simulate_bayes(commits, culprit, rate, prior, &mut rng);
+                        (sr, sr, swrong, sr)
+                    };
                     let (f_runs, f_wrong) =
                         simulate_repeat_n(commits, culprit, rate, n_fixed, true, &mut rng);
                     let (oe_runs, oe_wrong) =
                         simulate_repeat_n(commits, culprit, rate, n_oracle, true, &mut rng);
                     let (of_runs, _) =
                         simulate_repeat_n(commits, culprit, rate, n_oracle, false, &mut rng);
-                    (b_runs, b_wrong, f_runs, f_wrong, oe_runs, oe_wrong, of_runs)
+                    TrialRow {
+                        b_runs,
+                        b_wrong,
+                        f_runs,
+                        f_wrong,
+                        oe_runs,
+                        oe_wrong,
+                        of_runs,
+                        b_waves,
+                        seq_runs,
+                    }
                 })
                 .collect();
 
-            let mut b_sorted: Vec<usize> = trial_rows.iter().map(|r| r.0).collect();
+            let mut b_sorted: Vec<usize> = trial_rows.iter().map(|r| r.b_runs).collect();
             b_sorted.sort_unstable();
             let b_mean = (b_sorted.iter().sum::<usize>() as f64) / (trials as f64);
-            let b_wrong_cnt = trial_rows.iter().filter(|r| r.1).count();
-            let f_mean = (trial_rows.iter().map(|r| r.2).sum::<usize>() as f64) / (trials as f64);
-            let f_wrong = (trial_rows.iter().filter(|r| r.3).count() as f64) / (trials as f64);
-            let oe_mean = (trial_rows.iter().map(|r| r.4).sum::<usize>() as f64) / (trials as f64);
-            let oe_wrong = (trial_rows.iter().filter(|r| r.5).count() as f64) / (trials as f64);
-            let of_mean = (trial_rows.iter().map(|r| r.6).sum::<usize>() as f64) / (trials as f64);
+            let b_wrong_cnt = trial_rows.iter().filter(|r| r.b_wrong).count();
+            let f_mean =
+                (trial_rows.iter().map(|r| r.f_runs).sum::<usize>() as f64) / (trials as f64);
+            let f_wrong =
+                (trial_rows.iter().filter(|r| r.f_wrong).count() as f64) / (trials as f64);
+            let oe_mean =
+                (trial_rows.iter().map(|r| r.oe_runs).sum::<usize>() as f64) / (trials as f64);
+            let oe_wrong =
+                (trial_rows.iter().filter(|r| r.oe_wrong).count() as f64) / (trials as f64);
+            let of_mean =
+                (trial_rows.iter().map(|r| r.of_runs).sum::<usize>() as f64) / (trials as f64);
+            let waves_mean =
+                (trial_rows.iter().map(|r| r.b_waves).sum::<usize>() as f64) / (trials as f64);
+            let seq_mean =
+                (trial_rows.iter().map(|r| r.seq_runs).sum::<usize>() as f64) / (trials as f64);
 
             RateBenchResult {
                 rate,
@@ -231,6 +350,8 @@ pub fn run_bench_suite(
                 speedup_vs_fixed_es: f_mean / b_mean,
                 speedup_vs_oracle_es: oe_mean / b_mean,
                 speedup_vs_oracle_full: of_mean / b_mean,
+                bayes_mean_waves: is_parallel.then_some(waves_mean),
+                bayes_overshoot_ratio: is_parallel.then_some(b_mean / seq_mean.max(1e-9)),
             }
         })
         .collect();
@@ -275,5 +396,7 @@ pub fn run_bench_suite(
         mean_fixed_es_false_id_rate: mean_f_err,
         max_fixed_es_false_id_rate: max_f_err,
         rates: results,
+        jobs: is_parallel.then_some(jobs),
+        scheduler: is_parallel.then_some(scheduler),
     }
 }

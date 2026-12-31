@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand};
 
-use crate::math::{FaultModel, PriorConfig};
+use crate::math::{DispatchMode, FaultModel, PriorConfig, SchedulerKind};
 use crate::runner::StressMode;
 
 /// Bayesian git bisect and schedule-perturbation runner for intermittent test failures.
@@ -48,6 +48,12 @@ pub struct BenchArgs {
     /// Beta prior beta for post-culprit failure rate p_1.
     #[arg(long, default_value_t = 3.0)]
     pub prior_beta: f64,
+    /// Number of parallel worker slots to simulate (default 1 = sequential).
+    #[arg(long, default_value_t = 1, value_parser = parse_jobs)]
+    pub jobs: usize,
+    /// Parallel batch scheduler to simulate (`adaptive` or `modal`).
+    #[arg(long, default_value = "adaptive")]
+    pub scheduler: SchedulerKind,
     /// Emit structured JSON benchmark output instead of an ASCII table.
     #[arg(long, default_value_t = false)]
     pub json: bool,
@@ -91,6 +97,18 @@ pub struct RunArgs {
     /// Number of parallel ephemeral detached git worktrees.
     #[arg(long, default_value_t = 1, value_parser = parse_jobs)]
     pub jobs: usize,
+    /// Parallel batch scheduler (`adaptive` or `modal`).
+    #[arg(long, default_value = "adaptive")]
+    pub scheduler: SchedulerKind,
+    /// Parallel worker dispatch mode (`async` or `wave`).
+    #[arg(long, default_value = "async")]
+    pub dispatch: DispatchMode,
+    /// Optional deterministic seed for probe env `BAYES_BISECT_SEED` and trajectory lookahead.
+    #[arg(long)]
+    pub seed: Option<u64>,
+    /// Minimum relative EIG ratio (`eig_s / eig_0`) in `[0.0, 1.0]` to schedule additional parallel slots.
+    #[arg(long, default_value_t = 0.15, value_parser = parse_unit_interval)]
+    pub min_batch_efficiency: f64,
     /// Schedule-perturbation mode (`none`, `yield-jitter`, `core-pin`).
     #[arg(long, default_value = "none")]
     pub stress: StressMode,
@@ -232,6 +250,19 @@ fn parse_rate(raw: &str) -> Result<f64, String> {
         .map_err(|_| format!("invalid rate in --rates: {trimmed:?}"))?;
     if !val.is_finite() || val <= 0.0 || val >= 1.0 {
         return Err(format!("each rate must be strictly in (0, 1), got {val}"));
+    }
+    Ok(val)
+}
+
+fn parse_unit_interval(raw: &str) -> Result<f64, String> {
+    let trimmed = raw.trim();
+    let val: f64 = trimmed
+        .parse()
+        .map_err(|_| format!("invalid --min-batch-efficiency value: {trimmed:?}"))?;
+    if !val.is_finite() || !(0.0..=1.0).contains(&val) {
+        return Err(format!(
+            "--min-batch-efficiency must be within [0.0, 1.0], got {val}"
+        ));
     }
     Ok(val)
 }

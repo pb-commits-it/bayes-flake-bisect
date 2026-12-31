@@ -1,9 +1,10 @@
 //! Command-line interface, Monte-Carlo benchmarks, SVG posterior waterfall plates, session
-//! journaling, and audit replay.
+//! journaling, parallel dispatch, and audit replay.
 
 pub mod args;
 pub mod bench;
 pub mod bench_sim;
+pub mod dispatcher;
 pub mod display;
 pub mod journal;
 pub mod replay;

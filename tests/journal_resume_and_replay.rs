@@ -124,6 +124,9 @@ fn raw_byte_hash_chain_verifies_10000_adversarial_floats_without_reserialization
         stress: StressMode::None,
         jobs: 1,
         commits,
+        seed: None,
+        scheduler: None,
+        dispatch: None,
     };
 
     let mut writer = JournalWriter::create_new(&jpath, &header).unwrap();

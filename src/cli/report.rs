@@ -9,7 +9,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::git::dag::validate_oid;
 use crate::math::dag_model::MAX_LINEAR_NODES;
-use crate::math::{FaultModel, MultiFaultEngine, MultiFaultSummary, PosteriorEngine, PriorConfig};
+use crate::math::{
+    DispatchMode, FaultModel, MultiFaultEngine, MultiFaultSummary, PosteriorEngine, PriorConfig,
+    SchedulerKind,
+};
 use crate::runner::signals::last_signal;
 use crate::runner::{RunOutcome, StressMode};
 
@@ -83,6 +86,14 @@ pub struct BisectReport {
     pub session_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub journal_head_hash: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seed: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scheduler: Option<SchedulerKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dispatch: Option<DispatchMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cancelled_runs: Option<usize>,
 }
 
 pub fn build_report(
@@ -141,6 +152,10 @@ pub fn build_report(
         multi_fault: None,
         session_id: None,
         journal_head_hash: None,
+        seed: None,
+        scheduler: None,
+        dispatch: None,
+        cancelled_runs: None,
     }
 }
 
@@ -201,6 +216,10 @@ pub fn build_multi_fault_report(
         multi_fault: Some(summary),
         session_id: None,
         journal_head_hash: None,
+        seed: None,
+        scheduler: None,
+        dispatch: None,
+        cancelled_runs: None,
     }
 }
 
@@ -267,6 +286,11 @@ pub fn validate_report_schema(report: &BisectReport) -> Result<(), String> {
         return Err("report bad_oid does not match final commit oid".to_owned());
     }
     for (pos, trial) in report.trials.iter().enumerate() {
+        if trial.outcome == RunOutcome::Cancelled {
+            return Err(format!(
+                "trial {pos} has forbidden outcome 'cancelled' (cancelled runs must never be recorded)"
+            ));
+        }
         let Some(node) = report.commits.get(trial.commit_idx) else {
             return Err(format!(
                 "trial {pos} references out-of-bounds commit_idx {}",
