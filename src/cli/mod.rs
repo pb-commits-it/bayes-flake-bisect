@@ -1,10 +1,12 @@
 //! Command-line interface, Monte-Carlo benchmarks, calibration diagnostics, SVG posterior
-//! waterfall plates, session journaling, parallel dispatch, CI exporters, drift gate, and replay.
+//! waterfall & calibration plates, session journaling, parallel dispatch, CI exporters, drift gate,
+//! and audit replay.
 
 pub mod args;
 pub mod bench;
 pub mod bench_sim;
 pub mod calibrate;
+mod calibrate_svg;
 pub mod dispatcher;
 pub mod display;
 pub mod drift;

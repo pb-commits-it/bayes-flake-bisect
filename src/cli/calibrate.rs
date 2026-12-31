@@ -16,6 +16,7 @@ use crate::math::{
 
 use super::args::CalibrateArgs;
 use super::bench_sim::SplitMix64;
+use super::calibrate_svg::emit_calibration_plates;
 
 /// Fixed probe-budget snapshot checkpoints for non-degenerate decile reliability calibration.
 pub const CALIBRATION_BUDGETS: [usize; 4] = [5, 10, 20, 40];
@@ -877,6 +878,13 @@ pub fn execute_calibrate(args: &CalibrateArgs) -> ExitCode {
         args.jobs,
         args.scheduler,
     );
+
+    if let Some(dir) = &args.emit_svg_dir {
+        if let Err(e) = emit_calibration_plates(dir, &report) {
+            eprintln!("error: failed to generate calibration SVG plates: {e}");
+            return ExitCode::from(1);
+        }
+    }
 
     if args.json {
         match serde_json::to_string_pretty(&report) {

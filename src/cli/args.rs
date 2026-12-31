@@ -283,6 +283,9 @@ pub struct CalibrateArgs {
     /// Fail closed (exit 1) if core 3-scenario multi-fault accuracy falls below this bound (or is NaN).
     #[arg(long)]
     pub assert_min_model_accuracy: Option<f64>,
+    /// Optional output directory for light/dark SVG calibration reliability plates.
+    #[arg(long)]
+    pub emit_svg_dir: Option<PathBuf>,
 }
 
 impl RunArgs {

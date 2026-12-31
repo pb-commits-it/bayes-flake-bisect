@@ -70,6 +70,24 @@ fn verify_script_forbids_github_and_runs_msrv_tests() {
 }
 
 #[test]
+fn verify_script_avoids_pipefail_grep_hazards() {
+    let script =
+        fs::read_to_string(repo_root().join("scripts/verify.sh")).expect("read scripts/verify.sh");
+    assert!(
+        !script.contains("| grep"),
+        "scripts/verify.sh must not pipe into grep under set -euo pipefail (SIGPIPE hazard)"
+    );
+    assert!(
+        script.contains("VERIFY_STRICT_TREE") && script.contains("BAYES_BISECT_STRICT_TREE=1"),
+        "scripts/verify.sh must map VERIFY_STRICT_TREE=1 to BAYES_BISECT_STRICT_TREE=1"
+    );
+    assert!(
+        script.contains("VERIFY_OFFLINE") && script.contains("cargo fetch --locked"),
+        "scripts/verify.sh must support VERIFY_OFFLINE with cold-cache cargo fetch --locked hint"
+    );
+}
+
+#[test]
 fn strict_top_level_tree_allowlist_when_enabled() {
     if std::env::var("BAYES_BISECT_STRICT_TREE").as_deref() != Ok("1") {
         return;
@@ -182,6 +200,8 @@ fn committed_svgs_are_simulated_and_font_free() {
     for rel in [
         "assets/posterior-waterfall.svg",
         "assets/posterior-waterfall-dark.svg",
+        "assets/calibration-reliability.svg",
+        "assets/calibration-reliability-dark.svg",
     ] {
         let svg = fs::read_to_string(root.join(rel))
             .unwrap_or_else(|e| panic!("failed to read {rel}: {e}"));
@@ -189,17 +209,28 @@ fn committed_svgs_are_simulated_and_font_free() {
             svg.starts_with("<svg") && svg.trim_end().ends_with("</svg>"),
             "{rel} must be a complete SVG element"
         );
-        assert!(
-            svg.contains("Simulated 1000-commit posterior waterfall"),
-            "{rel} <desc> must label the 1000-commit waterfall as Simulated"
-        );
-        assert!(
-            svg.contains("Simulated single trace:"),
-            "{rel} Panel A subtitle must label the single trace as Simulated"
-        );
+        if rel.contains("posterior-waterfall") {
+            assert!(
+                svg.contains("Simulated 1000-commit posterior waterfall"),
+                "{rel} <desc> must label the 1000-commit waterfall as Simulated"
+            );
+            assert!(
+                svg.contains("Simulated single trace:"),
+                "{rel} Panel A subtitle must label the single trace as Simulated"
+            );
+        } else {
+            assert!(
+                svg.contains("Simulated 100-commit fixed-budget posterior reliability"),
+                "{rel} <desc> must label the calibration diagram as Simulated"
+            );
+            assert!(
+                svg.contains("Simulated prior-predictive"),
+                "{rel} Panel A subtitle must label calibration as Simulated"
+            );
+        }
         assert!(
             !svg.contains("Measured"),
-            "{rel} must not mislabel synthetic PRNG waterfall traces as Measured"
+            "{rel} must not mislabel synthetic PRNG plates as Measured"
         );
         let lower = svg.to_ascii_lowercase();
         for forbidden in [

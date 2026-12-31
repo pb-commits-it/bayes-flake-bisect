@@ -182,6 +182,80 @@ fn cli_exit_codes_match_documented_contract() {
         row2_lower.contains("cli") && row2_lower.contains("--max-runs"),
         "README.md exit code 2 row must document both CLI argument parse/usage errors and --max-runs exhaustion: {row2}"
     );
+    let row4 = readme
+        .lines()
+        .find(|line| line.starts_with("| `4` |"))
+        .expect("README.md must contain exit code 4 row");
+    assert!(
+        row4.to_ascii_lowercase().contains("drift"),
+        "README.md exit code 4 row must document failure-rate drift gate breach: {row4}"
+    );
+    assert!(
+        readme.contains("1 > 128+sig > 3 > 125 > 2 > 4 > 0"),
+        "README.md must document the total exit-code precedence order"
+    );
+    for code in [
+        "| `0` |",
+        "| `1` |",
+        "| `3` |",
+        "| `125` |",
+        "| `128+sig` |",
+    ] {
+        assert!(
+            readme.contains(code),
+            "README.md exit-code table must contain row {code}"
+        );
+    }
+}
+
+#[test]
+fn calibrate_emits_deterministic_light_and_dark_svg_plates() {
+    let dir1 = TempDir::new().unwrap();
+    let dir2 = TempDir::new().unwrap();
+    for dir in [dir1.path(), dir2.path()] {
+        let out = Command::new(bin_path())
+            .args([
+                "calibrate",
+                "--commits",
+                "30",
+                "--trials",
+                "20",
+                "--seed",
+                "20261221",
+                "--emit-svg-dir",
+                dir.to_str().unwrap(),
+            ])
+            .output()
+            .expect("run calibrate --emit-svg-dir");
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "stderr:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    for name in [
+        "calibration-reliability.svg",
+        "calibration-reliability-dark.svg",
+    ] {
+        let svg1 = fs::read_to_string(dir1.path().join(name)).unwrap();
+        let svg2 = fs::read_to_string(dir2.path().join(name)).unwrap();
+        assert_eq!(
+            svg1, svg2,
+            "{name} must be deterministically byte-identical"
+        );
+        assert!(svg1.starts_with("<svg") && svg1.trim_end().ends_with("</svg>"));
+        assert!(svg1.contains("Simulated"));
+        assert!(!svg1.contains("Measured"));
+        let stripped = svg1.replace("http://www.w3.org/2000/svg", "");
+        assert!(!stripped.contains("http://") && !stripped.contains("https://"));
+        let lower = svg1.to_ascii_lowercase();
+        assert!(
+            !lower.contains("@font-face")
+                && !lower.contains("data:font")
+                && !lower.contains(".woff")
+        );
+    }
 }
 
 #[test]
@@ -273,7 +347,28 @@ fn relative_program_path_resolves_against_work_dir() {
     perms.set_mode(0o755);
     fs::set_permissions(&script, perms).unwrap();
 
-    let res = run_command_in_dir(dir.path(), "./scripts/test.sh", &[], &RunConfig::default())
-        .expect("relative script must resolve against work_dir");
+    let res = {
+        let mut last = None;
+        for _ in 0..20 {
+            match run_command_in_dir(dir.path(), "./scripts/test.sh", &[], &RunConfig::default()) {
+                Ok(r) => {
+                    last = Some(Ok(r));
+                    break;
+                }
+                Err(bayes_flake_bisect::runner::exec::RunError::Io(e))
+                    if e.raw_os_error() == Some(libc::ETXTBSY) =>
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                    last = Some(Err(bayes_flake_bisect::runner::exec::RunError::Io(e)));
+                }
+                Err(e) => {
+                    last = Some(Err(e));
+                    break;
+                }
+            }
+        }
+        last.unwrap()
+            .expect("relative script must resolve against work_dir")
+    };
     assert_eq!(res.outcome, RunOutcome::Pass);
 }
