@@ -5,6 +5,8 @@ use std::process::Command;
 use std::time::Instant;
 
 use bayes_flake_bisect::cli::bench_sim::SplitMix64;
+use bayes_flake_bisect::cli::journal::JournalReader;
+use bayes_flake_bisect::math::dag_model::CommitDag;
 use bayes_flake_bisect::math::multi_fault::{FaultModel, MultiFaultConfig, MultiFaultEngine};
 use bayes_flake_bisect::math::posterior::PosteriorEngine;
 use bayes_flake_bisect::math::prior::PriorConfig;
@@ -557,4 +559,264 @@ sys.exit(1 if (seed % 4) == 0 else 0)
         assert_eq!(a["map_probability"], b["map_probability"]);
         assert_eq!(a["entropy_bits"], b["entropy_bits"]);
     }
+}
+
+fn build_periodic_merge_dag(cycles: usize) -> CommitDag {
+    // 1 root + cycles * (9 branch commits + 15 main commits + 1 merge commit) = 1 + 25 * cycles nodes.
+    // For cycles = 75, this yields a 1,876-node merge DAG.
+    let total = 1 + cycles * 25;
+    let mut oids = Vec::with_capacity(total);
+    let mut parents = Vec::with_capacity(total);
+    oids.push(format!("{:040x}", 0usize));
+    parents.push(Vec::new());
+    let mut main_tip = 0usize;
+    for _ in 0..cycles {
+        let fork = main_tip;
+        let mut branch_tip = fork;
+        for _ in 0..9 {
+            let idx = oids.len();
+            oids.push(format!("{idx:040x}"));
+            parents.push(vec![branch_tip]);
+            branch_tip = idx;
+        }
+        let mut lane_tip = fork;
+        for _ in 0..15 {
+            let idx = oids.len();
+            oids.push(format!("{idx:040x}"));
+            parents.push(vec![lane_tip]);
+            lane_tip = idx;
+        }
+        let merge_idx = oids.len();
+        oids.push(format!("{merge_idx:040x}"));
+        parents.push(vec![lane_tip, branch_tip]);
+        main_tip = merge_idx;
+    }
+    CommitDag::from_parents(oids, parents).expect("valid periodic merge DAG")
+}
+
+#[test]
+fn lookahead_work_budget_is_enforced_unclamped_on_large_merge_dag_and_high_concurrency() {
+    // 1. 1,876-commit merge DAG under --model auto (s = 0, s = 2, s = 4).
+    let dag = build_periodic_merge_dag(75);
+    assert_eq!(dag.len(), 1_876);
+    assert!(!dag.is_linear());
+
+    let mut mf = MultiFaultEngine::new(
+        dag.clone(),
+        MultiFaultConfig::new(FaultModel::Auto, PriorConfig::default()),
+    )
+    .unwrap();
+    let mid = 37 * 25 + 15;
+    let tip = dag.len() - 1;
+    mf.record_observation(0, false).unwrap();
+    mf.record_observation(mid, true).unwrap();
+    mf.record_observation(tip, true).unwrap();
+    assert!(mf.block_count() >= 2);
+
+    // Base decision (s = 0): full all-candidate scoring would exceed 2,000,000 ops, so Tier 2
+    // representative reduction MUST trigger and report honest un-clamped ops <= MAX_LOOKAHEAD_WORK.
+    let (j0, eig0, tier0, ops0) =
+        select_hedged_probe(&mf, &[], 20261230, 1, MAX_LOOKAHEAD_WORK).unwrap();
+    assert!((1..dag.len()).contains(&j0));
+    assert!(eig0 >= 0.0 && eig0.is_finite());
+    assert!(
+        tier0 >= 2,
+        "1,876-commit merge DAG must trigger budgeted representative fallback (got tier {tier0})"
+    );
+    assert!(
+        ops0 > 0 && ops0 <= MAX_LOOKAHEAD_WORK,
+        "unclamped ops0={ops0} must be strictly within 1..={MAX_LOOKAHEAD_WORK}"
+    );
+
+    // With 2 and 4 in-flight commits, total tree + recompute + leaf ops remain strictly within cap.
+    for (step, in_flight) in [
+        (2u64, &[mid, tip][..]),
+        (3u64, &[250usize, 600, 1100, 1500][..]),
+    ] {
+        let (js, eigs, tier_s, ops_s) =
+            select_hedged_probe(&mf, in_flight, 20261230, step, MAX_LOOKAHEAD_WORK).unwrap();
+        assert!((1..dag.len()).contains(&js));
+        assert!(eigs >= 0.0 && eigs.is_finite());
+        assert!(tier_s >= 2);
+        assert!(
+            ops_s > 0 && ops_s <= MAX_LOOKAHEAD_WORK,
+            "in_flight={in_flight:?}: unclamped ops={ops_s} exceeded cap {MAX_LOOKAHEAD_WORK}"
+        );
+    }
+
+    // 2. Non-vacuous tight-budget enforcement on both PosteriorEngine (general DAG) and
+    //    MultiFaultEngine (merge DAG): unconstrained work > tight_budget, and tight_budget
+    //    forces budgeted reduction with true un-clamped ops <= tight_budget.
+    let small_dag = build_periodic_merge_dag(6); // 151 nodes
+    let mut sp = PosteriorEngine::new(small_dag.clone(), PriorConfig::default()).unwrap();
+    sp.record_observation(0, false).unwrap();
+    sp.record_observation(150, true).unwrap();
+    let (_, _, tier_full, ops_full) =
+        select_hedged_probe(&sp, &[], 7, 1, MAX_LOOKAHEAD_WORK).unwrap();
+    assert_eq!(tier_full, 1);
+    assert!(
+        ops_full > 1_000,
+        "unconstrained 150-node general DAG base decision must exceed 1,000 ops (got {ops_full})"
+    );
+    let tight_budget = 600usize;
+    let (jt, eigt, tier_tight, ops_tight) =
+        select_hedged_probe(&sp, &[], 7, 1, tight_budget).unwrap();
+    assert!((1..small_dag.len()).contains(&jt));
+    assert!(eigt >= 0.0 && eigt.is_finite());
+    assert_eq!(tier_tight, 2);
+    assert!(
+        ops_tight > 0 && ops_tight <= tight_budget,
+        "PosteriorEngine tight budget: ops={ops_tight} must be in 1..={tight_budget}"
+    );
+
+    let mut smf = MultiFaultEngine::new(
+        small_dag.clone(),
+        MultiFaultConfig::new(FaultModel::Auto, PriorConfig::default()),
+    )
+    .unwrap();
+    smf.record_observation(0, false).unwrap();
+    smf.record_observation(75, true).unwrap();
+    smf.record_observation(150, true).unwrap();
+    let (_, _, _, mf_ops_full) =
+        select_hedged_probe(&smf, &[75], 7, 2, MAX_LOOKAHEAD_WORK).unwrap();
+    assert!(mf_ops_full > 500);
+    let (_, _, mf_tier_tight, mf_ops_tight) = select_hedged_probe(&smf, &[75], 7, 2, 500).unwrap();
+    assert!(mf_tier_tight >= 2);
+    assert!(
+        mf_ops_tight > 0 && mf_ops_tight <= 500,
+        "MultiFaultEngine tight budget: ops={mf_ops_tight} must be in 1..=500"
+    );
+
+    // 3. Single-fault linear M = 100,000 with s = 63 in flight (Tier 3):
+    //    must trim trajectories/conditioning steps so real unclamped ops <= MAX_LOOKAHEAD_WORK.
+    let mut big_lin = PosteriorEngine::linear(100_000, PriorConfig::default()).unwrap();
+    big_lin.record_observation(0, false).unwrap();
+    big_lin.record_observation(100_000, true).unwrap();
+    let in_flight_63: Vec<usize> = (1..=63).map(|i| i * 1_500).collect();
+    let (j_lin, eig_lin, tier_lin, ops_lin) =
+        select_hedged_probe(&big_lin, &in_flight_63, 20261230, 1, MAX_LOOKAHEAD_WORK).unwrap();
+    assert!((1..=100_000).contains(&j_lin));
+    assert!(eig_lin >= 0.0 && eig_lin.is_finite());
+    assert_eq!(tier_lin, 3);
+    assert!(
+        ops_lin > 0 && ops_lin <= MAX_LOOKAHEAD_WORK,
+        "M=100k s=63 Tier-3 ops={ops_lin} exceeded cap {MAX_LOOKAHEAD_WORK}"
+    );
+}
+
+#[test]
+fn wave_dispatch_records_every_completed_probe_on_mid_wave_convergence() {
+    let (repo_tmp, oids) = make_linear_repo(13);
+    let r = repo_tmp.path();
+    let scratch = TempDir::new().unwrap();
+
+    // Deterministic 30%-flaky culprit at commit 7 that atomically records every execution to a counter file.
+    let probe = r#"
+import os, sys
+counter_path = sys.argv[1]
+idx = int(open("idx.txt").read().strip())
+seed = int(os.environ.get("BAYES_BISECT_SEED", "0"))
+step = os.environ.get("BAYES_BISECT_STEP", "0")
+fd = os.open(counter_path, os.O_CREAT | os.O_APPEND | os.O_WRONLY, 0o600)
+try:
+    os.write(fd, f"{step}:{idx}\n".encode())
+finally:
+    os.close(fd)
+if idx < 7:
+    sys.exit(0)
+sys.exit(1 if (seed % 10) < 3 else 0)
+"#;
+
+    let mut observed_mid_wave_convergence = false;
+    for seed in 1u64..=15 {
+        let counter_path = scratch.path().join(format!("exec-count-{seed}.log"));
+        let journal_path = scratch.path().join(format!("wave-{seed}.jsonl"));
+        let report_path = scratch.path().join(format!("wave-{seed}.json"));
+
+        let out = Command::new(bin_path())
+            .args([
+                "run",
+                "--repo",
+                r.to_str().unwrap(),
+                "--good",
+                &oids[0],
+                "--bad",
+                &oids[13],
+                "--jobs",
+                "4",
+                "--dispatch",
+                "wave",
+                "--scheduler",
+                "modal",
+                "--seed",
+                &seed.to_string(),
+                "--max-runs",
+                "200",
+                "--quiet",
+                "--journal",
+                journal_path.to_str().unwrap(),
+                "--json-out",
+                report_path.to_str().unwrap(),
+                "--",
+                "python3",
+                "-S",
+                "-c",
+                probe,
+                counter_path.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "seed {seed} stderr:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+
+        let executed_lines: Vec<String> = fs::read_to_string(&counter_path)
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        let rep: Value = serde_json::from_str(&fs::read_to_string(&report_path).unwrap()).unwrap();
+        let trials = rep["trials"].as_array().unwrap();
+        let total_runs = rep["total_runs"].as_u64().unwrap() as usize;
+        let parsed_journal = JournalReader::read_only(&journal_path, false).unwrap();
+
+        assert_eq!(
+            trials.len(),
+            executed_lines.len(),
+            "seed {seed}: report trials ({}) must equal executed probe count ({})",
+            trials.len(),
+            executed_lines.len()
+        );
+        assert_eq!(
+            total_runs + 1,
+            executed_lines.len(),
+            "seed {seed}: total_runs ({total_runs}) + 1 good preflight must equal executed count ({})",
+            executed_lines.len()
+        );
+        assert_eq!(
+            parsed_journal.trials.len(),
+            executed_lines.len(),
+            "seed {seed}: journal trial count ({}) must equal executed probe count ({})",
+            parsed_journal.trials.len(),
+            executed_lines.len()
+        );
+        assert_eq!(rep["cancelled_runs"].as_u64(), Some(0));
+
+        // Check whether an earlier slot inside the final wave already crossed confidence 0.995
+        // while subsequent slots in that same completed wave were still faithfully recorded.
+        if trials.len() >= 2
+            && trials[..trials.len() - 1]
+                .iter()
+                .any(|t| t["map_probability"].as_f64().unwrap_or(0.0) >= 0.995)
+        {
+            observed_mid_wave_convergence = true;
+        }
+    }
+    assert!(
+        observed_mid_wave_convergence,
+        "test suite must exercise at least one mid-wave convergence where trailing wave slots are recorded"
+    );
 }

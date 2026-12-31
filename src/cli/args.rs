@@ -263,7 +263,7 @@ pub struct CalibrateArgs {
     #[arg(long, default_value_t = 3.0)]
     pub prior_beta: f64,
     /// Comma-separated scenario groups (`all`, `prior-predictive`, `fixed-rates`, `multi-fault`, `parallel`).
-    #[arg(long, default_value = "all", value_delimiter = ',')]
+    #[arg(long, default_value = "all", value_delimiter = ',', value_parser = parse_calibrate_scenario)]
     pub scenarios: Vec<String>,
     /// Parallel worker slots for adaptive-vs-modal overshoot calibration.
     #[arg(long, default_value_t = 4, value_parser = parse_jobs)]
@@ -404,6 +404,16 @@ fn parse_nonneg_unit(raw: &str) -> Result<f64, String> {
         ));
     }
     Ok(val)
+}
+
+fn parse_calibrate_scenario(raw: &str) -> Result<String, String> {
+    let norm = raw.trim().to_ascii_lowercase();
+    match norm.as_str() {
+        "all" | "prior-predictive" | "fixed-rates" | "multi-fault" | "parallel" => Ok(norm),
+        _ => Err(format!(
+            "invalid --scenarios value {raw:?}; expected all, prior-predictive, fixed-rates, multi-fault, or parallel"
+        )),
+    }
 }
 
 fn parse_confidence_open(raw: &str) -> Result<f64, String> {

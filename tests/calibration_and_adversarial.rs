@@ -109,7 +109,7 @@ fn fixed_budget_prior_predictive_calibration_clopper_pearson_edges_and_nan_safe_
         .iter()
         .any(|r| !r.included_in_core_accuracy && r.scenario_name.contains("0.08->0.45")));
 
-    // 3. CLI fail-closed NaN-safe --assert-* checks.
+    // 3. CLI fail-closed NaN-safe and zero-scenario --assert-* checks.
     for bad_args in [
         &[
             "calibrate",
@@ -152,6 +152,17 @@ fn fixed_budget_prior_predictive_calibration_clopper_pearson_edges_and_nan_safe_
             "10",
             "--scenarios",
             "prior-predictive",
+            "--assert-min-model-accuracy",
+            "0.85",
+        ][..],
+        &[
+            "calibrate",
+            "--commits",
+            "20",
+            "--trials",
+            "10",
+            "--scenarios",
+            "prior-predictive",
             "--assert-max-ece",
             "0.0",
         ][..],
@@ -163,6 +174,45 @@ fn fixed_budget_prior_predictive_calibration_clopper_pearson_edges_and_nan_safe_
             "expected fail-closed exit 1 for {bad_args:?}"
         );
     }
+
+    // Unknown --scenarios values must fail closed with clap usage exit 2 (never silently ignored).
+    let bad_scenario = Command::new(bin_path())
+        .args([
+            "calibrate",
+            "--commits",
+            "20",
+            "--trials",
+            "10",
+            "--scenarios",
+            "multifault",
+            "--assert-min-model-accuracy",
+            "0.99",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        bad_scenario.status.code(),
+        Some(2),
+        "unknown --scenarios name must fail closed with exit 2"
+    );
+
+    // Direct API check: zero multi-fault rows produces NaN core accuracy, and converged + capped == trials.
+    let pp_only = run_calibration_suite(
+        20,
+        10,
+        20261221,
+        PriorConfig::default(),
+        &["prior-predictive".to_owned()],
+        4,
+        SchedulerKind::Adaptive,
+    );
+    assert!(pp_only.core_model_selection_accuracy.is_nan());
+    assert_eq!(pp_only.scenarios.len(), 1);
+    assert_eq!(
+        pp_only.scenarios[0].converged_trials + pp_only.scenarios[0].capped_trials,
+        pp_only.scenarios[0].trials
+    );
+    assert!(pp_only.scenarios[0].converged_false_id_count <= pp_only.scenarios[0].false_id_count);
 }
 
 #[test]

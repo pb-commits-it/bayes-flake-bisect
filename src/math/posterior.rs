@@ -25,6 +25,7 @@ pub struct PosteriorEngine {
     pub(crate) entropy_bits: f64,
     pub(crate) map_idx: usize,
     pub(crate) map_class_prob: f64,
+    pub(crate) last_recompute_ops: usize,
 }
 
 impl PosteriorEngine {
@@ -48,6 +49,7 @@ impl PosteriorEngine {
             entropy_bits: 0.0,
             map_idx: 1,
             map_class_prob: 0.0,
+            last_recompute_ops: 0,
         };
         engine.recompute(0)?;
         Ok(engine)
@@ -129,6 +131,12 @@ impl PosteriorEngine {
     pub(crate) fn recompute(&mut self, trigger_idx: usize) -> Result<(), PosteriorError> {
         self.update_pooled_counts();
         let n = self.dag.len();
+        let m = n.saturating_sub(1);
+        self.last_recompute_ops = if self.dag.is_linear() {
+            m
+        } else {
+            m.saturating_mul(self.tested_commits.len().saturating_add(1))
+        };
         let (a1, b1) = (self.prior.culprit_alpha, self.prior.culprit_beta);
         let base_lb1 = ln_beta(a1, b1);
         let base_lb0 = self.prior.background_noise.map(|(a0, b0)| ln_beta(a0, b0));
@@ -201,6 +209,17 @@ impl PosteriorEngine {
     }
     pub fn entropy_bits(&self) -> f64 {
         self.entropy_bits
+    }
+    pub(crate) fn last_recompute_ops(&self) -> usize {
+        self.last_recompute_ops
+    }
+    pub(crate) fn estimated_recompute_ops(&self) -> usize {
+        let m = self.dag.num_candidates().max(1);
+        if self.dag.is_linear() {
+            m
+        } else {
+            m.saturating_mul(self.tested_commits.len().saturating_add(2))
+        }
     }
     /// Returns `(representative_idx, probability)` of the highest-probability culprit equivalence class.
     ///

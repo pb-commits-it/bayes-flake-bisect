@@ -755,16 +755,14 @@ fn run_bad_tip_preflight(
         RunOutcome::Fail | RunOutcome::Timeout => engine.record_observation(bad_idx, true),
         RunOutcome::Interrupted | RunOutcome::Cancelled => unreachable!(),
     };
-    match update_res {
-        Ok(()) => {}
+    let terminal_err_status = match update_res {
+        Ok(()) => None,
         Err(PosteriorError::ZeroNoiseContradiction { .. }) => {
-            return Ok(BisectStatus::GoodFailedZeroNoise);
+            Some(BisectStatus::GoodFailedZeroNoise)
         }
-        Err(PosteriorError::AllCandidatesUntestable) => {
-            return Ok(BisectStatus::AllUntestable);
-        }
+        Err(PosteriorError::AllCandidatesUntestable) => Some(BisectStatus::AllUntestable),
         Err(e) => return Err(e.to_string()),
-    }
+    };
     let (map_idx, map_prob) = engine.map_culprit();
     let trial = TrialRecord {
         step: ticket as usize,
@@ -785,7 +783,9 @@ fn run_bad_tip_preflight(
     }
     trials.push(trial);
 
-    if engine.is_converged() {
+    if let Some(st) = terminal_err_status {
+        Ok(st)
+    } else if engine.is_converged() {
         Ok(BisectStatus::Converged)
     } else {
         Ok(BisectStatus::MaxRunsExhausted)

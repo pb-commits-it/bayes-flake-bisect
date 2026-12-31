@@ -803,3 +803,158 @@ fn lock_verified_repo_scoped_worktree_sweep_preserves_live_other_repo_and_user_w
         .open(user_wt_dir.join("ok"))
         .and_then(|mut f| f.write_all(b"ok"));
 }
+
+#[test]
+fn zero_noise_contradiction_is_recorded_and_replays_as_exit_3_from_journal_and_json() {
+    // Build a diamond merge repository with 2 commits per branch where both parallel branches
+    // fail under --model single (p0 = 0):
+    //   c0 (good, pass) -> a1 -> a2 (branch A, fail)
+    //                   -> b1 -> b2 (branch B, fail)
+    //                   -> m (merge of a2 & b2, fail)
+    // A single failure on a2 or b2 leaves 2 candidates at 50%/50% (< 99.5%), so neither
+    // wave nor async converges early before the opposing branch triggers exit 3.
+    let repo_tmp = TempDir::new().unwrap();
+    let r = repo_tmp.path();
+    git(r, &["init", "-b", "main"]);
+    git(r, &["config", "commit.gpgsign", "false"]);
+
+    fs::write(r.join("state.txt"), "good\n").unwrap();
+    git(r, &["add", "state.txt"]);
+    git(r, &["commit", "-q", "-m", "c0 good"]);
+    let oid_good = git(r, &["rev-parse", "HEAD"]);
+
+    git(r, &["checkout", "-q", "-b", "branch-a"]);
+    fs::write(r.join("branch_a.txt"), "fail-a1\n").unwrap();
+    git(r, &["add", "branch_a.txt"]);
+    git(r, &["commit", "-q", "-m", "a1 branch-a fault"]);
+    fs::write(r.join("branch_a.txt"), "fail-a2\n").unwrap();
+    git(r, &["add", "branch_a.txt"]);
+    git(r, &["commit", "-q", "-m", "a2 branch-a follow-up"]);
+
+    git(r, &["checkout", "-q", "main"]);
+    fs::write(r.join("branch_b.txt"), "fail-b1\n").unwrap();
+    git(r, &["add", "branch_b.txt"]);
+    git(r, &["commit", "-q", "-m", "b1 branch-b fault"]);
+    fs::write(r.join("branch_b.txt"), "fail-b2\n").unwrap();
+    git(r, &["add", "branch_b.txt"]);
+    git(r, &["commit", "-q", "-m", "b2 branch-b follow-up"]);
+
+    git(r, &["merge", "-q", "--no-ff", "branch-a", "-m", "m merge"]);
+    let oid_bad = git(r, &["rev-parse", "HEAD"]);
+
+    let probe = "if [ -f branch_a.txt ] || [ -f branch_b.txt ]; then exit 1; else exit 0; fi";
+    let scratch = TempDir::new().unwrap();
+
+    for (label, dispatch, jobs) in [("wave", "wave", "4"), ("async", "async", "2")] {
+        let journal = scratch.path().join(format!("contra-{label}.jsonl"));
+        let report_path = scratch.path().join(format!("contra-{label}.json"));
+        let replayed_j = scratch.path().join(format!("replayed-j-{label}.json"));
+        let replayed_r = scratch.path().join(format!("replayed-r-{label}.json"));
+
+        let run_out = Command::new(bin_path())
+            .args([
+                "run",
+                "--repo",
+                r.to_str().unwrap(),
+                "--good",
+                &oid_good,
+                "--bad",
+                &oid_bad,
+                "--model",
+                "single",
+                "--jobs",
+                jobs,
+                "--dispatch",
+                dispatch,
+                "--scheduler",
+                "modal",
+                "--seed",
+                "1",
+                "--max-runs",
+                "20",
+                "--quiet",
+                "--journal",
+                journal.to_str().unwrap(),
+                "--json-out",
+                report_path.to_str().unwrap(),
+                "--",
+                "sh",
+                "-c",
+                probe,
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(
+            run_out.status.code(),
+            Some(3),
+            "{label}: live run must exit 3 on zero-noise contradiction; stderr:\n{}",
+            String::from_utf8_lossy(&run_out.stderr)
+        );
+
+        let rep: Value = serde_json::from_str(&fs::read_to_string(&report_path).unwrap()).unwrap();
+        assert_eq!(rep["status"].as_str(), Some("good-failed-zero-noise"));
+        let trials = rep["trials"].as_array().unwrap();
+        let total_runs = rep["total_runs"].as_u64().unwrap() as usize;
+        let recorded_cand_runs = trials
+            .iter()
+            .filter(|t| t["step"].as_u64().unwrap_or(0) > 0)
+            .count();
+        assert_eq!(
+            recorded_cand_runs, total_runs,
+            "{label}: triggering contradiction trial must be recorded in report trials"
+        );
+        let parsed = JournalReader::read_only(&journal, false).unwrap();
+        assert_eq!(
+            parsed.trials.len(),
+            trials.len(),
+            "{label}: journal trial count must match report trial count including contradiction run"
+        );
+
+        // Replaying the journal MUST reproduce exit 3 identically.
+        let rep_j_out = Command::new(bin_path())
+            .args([
+                "replay-log",
+                journal.to_str().unwrap(),
+                "--json-out",
+                replayed_j.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(
+            rep_j_out.status.code(),
+            Some(3),
+            "{label}: replay-log on journal must reproduce exit 3; stdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&rep_j_out.stdout),
+            String::from_utf8_lossy(&rep_j_out.stderr)
+        );
+
+        // Replaying the JSON report MUST reproduce exit 3 identically.
+        let rep_r_out = Command::new(bin_path())
+            .args([
+                "replay-log",
+                report_path.to_str().unwrap(),
+                "--json-out",
+                replayed_r.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(
+            rep_r_out.status.code(),
+            Some(3),
+            "{label}: replay-log on JSON report must reproduce exit 3; stdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&rep_r_out.stdout),
+            String::from_utf8_lossy(&rep_r_out.stderr)
+        );
+
+        // Re-replaying the replayed JSON report must remain idempotently exit 3.
+        let rep_again = Command::new(bin_path())
+            .args(["replay-log", replayed_j.to_str().unwrap()])
+            .output()
+            .unwrap();
+        assert_eq!(
+            rep_again.status.code(),
+            Some(3),
+            "{label}: second replay-log pass must still reproduce exit 3"
+        );
+    }
+}

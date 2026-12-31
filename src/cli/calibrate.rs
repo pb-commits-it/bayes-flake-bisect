@@ -57,11 +57,16 @@ pub struct ScenarioCalibration {
     pub is_prior_predictive: bool,
     pub fixed_rate: Option<f64>,
     pub trials: usize,
+    pub converged_trials: usize,
+    pub capped_trials: usize,
     pub mean_runs: f64,
     pub median_runs: f64,
     pub false_id_count: usize,
     pub false_id_rate: f64,
     pub false_id_ci95: (f64, f64),
+    pub converged_false_id_count: usize,
+    pub converged_false_id_rate: f64,
+    pub converged_false_id_ci95: (f64, f64),
     pub final_ece: f64,
     pub final_brier_score: f64,
     pub final_log_loss: f64,
@@ -157,6 +162,7 @@ struct SnapshotSample {
 #[derive(Clone, Debug)]
 struct TrialCalOutcome {
     runs: usize,
+    converged: bool,
     wrong: bool,
     final_sample: SnapshotSample,
     budget_samples: [SnapshotSample; 4],
@@ -316,6 +322,7 @@ fn simulate_single_scenario(
             let (map_idx, _) = engine.map_culprit();
             TrialCalOutcome {
                 runs,
+                converged: engine.is_converged(),
                 wrong: map_idx != culprit,
                 final_sample,
                 budget_samples,
@@ -326,7 +333,9 @@ fn simulate_single_scenario(
     // Sequential index-ordered reduction for guaranteed bit-identicity across core counts.
     let mut runs_sorted: Vec<usize> = Vec::with_capacity(trials);
     let mut runs_sum = 0usize;
+    let mut converged_trials = 0usize;
     let mut false_id_count = 0usize;
+    let mut converged_false_id_count = 0usize;
     let mut final_samples = Vec::with_capacity(trials);
     let mut per_budget: [Vec<SnapshotSample>; 4] = [
         Vec::with_capacity(trials),
@@ -339,6 +348,12 @@ fn simulate_single_scenario(
     for out in outcomes {
         runs_sorted.push(out.runs);
         runs_sum += out.runs;
+        if out.converged {
+            converged_trials += 1;
+            if out.wrong {
+                converged_false_id_count += 1;
+            }
+        }
         if out.wrong {
             false_id_count += 1;
         }
@@ -383,16 +398,27 @@ fn simulate_single_scenario(
     }
 
     let nf = trials.max(1) as f64;
+    let capped_trials = trials.saturating_sub(converged_trials);
+    let converged_false_id_rate = if converged_trials > 0 {
+        (converged_false_id_count as f64) / (converged_trials as f64)
+    } else {
+        0.0
+    };
     ScenarioCalibration {
         name: name.to_owned(),
         is_prior_predictive: fixed_rate.is_none(),
         fixed_rate,
         trials,
+        converged_trials,
+        capped_trials,
         mean_runs: (runs_sum as f64) / nf,
         median_runs,
         false_id_count,
         false_id_rate: (false_id_count as f64) / nf,
         false_id_ci95: clopper_pearson_95(false_id_count, trials),
+        converged_false_id_count,
+        converged_false_id_rate,
+        converged_false_id_ci95: clopper_pearson_95(converged_false_id_count, converged_trials),
         final_ece,
         final_brier_score: final_brier,
         final_log_loss: final_ll,
@@ -808,7 +834,7 @@ pub fn run_calibration_suite(
     let core_acc = if core_tot > 0 {
         (core_ok as f64) / (core_tot as f64)
     } else {
-        1.0
+        f64::NAN
     };
     let core_ci = clopper_pearson_95(core_ok, core_tot);
 
@@ -950,6 +976,19 @@ fn print_calibration_table(r: &CalibrateReport) {
                 s.fixed_budget_pooled_log_loss
             );
         }
+        if let Some(pp) = r.scenarios.iter().find(|s| s.is_prior_predictive) {
+            println!(
+                "Prior-predictive converged false-ID: {:.2}% ({}/{} converged, 95% CP CI [{:.2}%, {:.2}%]); {}/{} capped at probe limit ({:.2}% overall MAP error)",
+                pp.converged_false_id_rate * 100.0,
+                pp.converged_false_id_count,
+                pp.converged_trials,
+                pp.converged_false_id_ci95.0 * 100.0,
+                pp.converged_false_id_ci95.1 * 100.0,
+                pp.capped_trials,
+                pp.trials,
+                pp.false_id_rate * 100.0,
+            );
+        }
     }
     if !r.confusion_matrix.is_empty() {
         println!("\nMulti-fault model-selection confusion matrix (Jeffreys ln BF >= 2.3):");
@@ -984,15 +1023,17 @@ fn print_calibration_table(r: &CalibrateReport) {
         );
     }
     if !r.parallel_comparison.is_empty() {
-        println!("\nParallel scheduler overshoot comparison (adaptive vs modal):");
+        println!("\nParallel scheduler comparison (adaptive vs modal):");
         for p in &r.parallel_comparison {
             println!(
-                "  p={:.4} jobs={}: adaptive {:.1} runs ({:.2} tail waste) vs modal {:.1} runs ({:.2} tail waste)",
+                "  p={:.4} jobs={}: adaptive {:.1} runs / {:.1} waves ({:.2} tail waste) vs modal {:.1} runs / {:.1} waves ({:.2} tail waste)",
                 p.rate,
                 p.jobs,
                 p.adaptive_mean_runs,
+                p.adaptive_mean_waves,
                 p.adaptive_tail_overshoot,
                 p.modal_mean_runs,
+                p.modal_mean_waves,
                 p.modal_tail_overshoot
             );
         }

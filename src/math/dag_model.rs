@@ -211,4 +211,15 @@ impl CommitDag {
         let word = self.ancestors[descendant * self.words_per_node + (ancestor / 64)];
         (word & (1u64 << (ancestor % 64))) != 0
     }
+
+    #[inline]
+    pub(crate) fn words_per_node(&self) -> usize {
+        self.words_per_node
+    }
+
+    #[inline]
+    pub(crate) fn ancestors_words(&self, node: usize) -> &[u64] {
+        let base = node * self.words_per_node;
+        &self.ancestors[base..base + self.words_per_node]
+    }
 }

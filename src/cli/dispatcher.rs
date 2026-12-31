@@ -323,19 +323,13 @@ pub fn execute_async_bisect<E: BisectDispatchEngine>(
                         }
                         RunOutcome::Interrupted | RunOutcome::Cancelled => unreachable!(),
                     };
-                    match update_res {
-                        Ok(()) => {}
+                    let terminal_err_status = match update_res {
+                        Ok(()) => None,
                         Err(PosteriorError::ZeroNoiseContradiction { .. }) => {
-                            final_status = BisectStatus::GoodFailedZeroNoise;
-                            cancel_flag.store(true, Ordering::Release);
-                            stopping = true;
-                            continue;
+                            Some(BisectStatus::GoodFailedZeroNoise)
                         }
                         Err(PosteriorError::AllCandidatesUntestable) => {
-                            final_status = BisectStatus::AllUntestable;
-                            cancel_flag.store(true, Ordering::Release);
-                            stopping = true;
-                            continue;
+                            Some(BisectStatus::AllUntestable)
                         }
                         Err(e) => {
                             if first_err.is_none() {
@@ -345,7 +339,7 @@ pub fn execute_async_bisect<E: BisectDispatchEngine>(
                             stopping = true;
                             continue;
                         }
-                    }
+                    };
 
                     let (map_idx, map_prob) = engine.map_culprit();
                     let trial = TrialRecord {
@@ -374,7 +368,11 @@ pub fn execute_async_bisect<E: BisectDispatchEngine>(
                     }
                     trials.push(trial);
 
-                    if engine.is_converged() {
+                    if let Some(st) = terminal_err_status {
+                        final_status = st;
+                        cancel_flag.store(true, Ordering::Release);
+                        stopping = true;
+                    } else if engine.is_converged() {
                         final_status = BisectStatus::Converged;
                         cancel_flag.store(true, Ordering::Release);
                         stopping = true;
@@ -464,7 +462,7 @@ pub fn execute_wave_bisect<E: BisectDispatchEngine>(
 
         for ((rec, ticket), outcome_res) in batch.into_iter().zip(tickets).zip(wave_results) {
             let res = outcome_res?;
-            if res.outcome == RunOutcome::Interrupted || is_interrupted() {
+            if res.outcome == RunOutcome::Interrupted {
                 return Ok(DispatchOutcome {
                     status: BisectStatus::Interrupted,
                     cancelled_runs: 0,
@@ -482,22 +480,14 @@ pub fn execute_wave_bisect<E: BisectDispatchEngine>(
                 }
                 RunOutcome::Interrupted | RunOutcome::Cancelled => unreachable!(),
             };
-            match update_res {
-                Ok(()) => {}
+            let terminal_err_status = match update_res {
+                Ok(()) => None,
                 Err(PosteriorError::ZeroNoiseContradiction { .. }) => {
-                    return Ok(DispatchOutcome {
-                        status: BisectStatus::GoodFailedZeroNoise,
-                        cancelled_runs: 0,
-                    });
+                    Some(BisectStatus::GoodFailedZeroNoise)
                 }
-                Err(PosteriorError::AllCandidatesUntestable) => {
-                    return Ok(DispatchOutcome {
-                        status: BisectStatus::AllUntestable,
-                        cancelled_runs: 0,
-                    });
-                }
+                Err(PosteriorError::AllCandidatesUntestable) => Some(BisectStatus::AllUntestable),
                 Err(e) => return Err(e.to_string()),
-            }
+            };
 
             let (map_idx, map_prob) = engine.map_culprit();
             let trial = TrialRecord {
@@ -519,12 +509,25 @@ pub fn execute_wave_bisect<E: BisectDispatchEngine>(
             }
             trials.push(trial);
 
-            if engine.is_converged() {
+            if let Some(st) = terminal_err_status {
                 return Ok(DispatchOutcome {
-                    status: BisectStatus::Converged,
+                    status: st,
                     cancelled_runs: 0,
                 });
             }
+        }
+
+        if is_interrupted() {
+            return Ok(DispatchOutcome {
+                status: BisectStatus::Interrupted,
+                cancelled_runs: 0,
+            });
+        }
+        if engine.is_converged() {
+            return Ok(DispatchOutcome {
+                status: BisectStatus::Converged,
+                cancelled_runs: 0,
+            });
         }
     }
 

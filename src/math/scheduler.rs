@@ -162,9 +162,18 @@ pub trait LookaheadEngine: Clone {
     fn entropy_bits(&self) -> f64;
     fn record_observation(&mut self, commit_idx: usize, failed: bool)
         -> Result<(), PosteriorError>;
+    fn last_recompute_ops(&self) -> usize;
+    fn estimated_recompute_ops(&self) -> usize;
+    fn estimated_pred_prob_ops(&self) -> usize;
     fn predictive_fail_prob(&self, commit_idx: usize) -> f64;
+    fn predictive_fail_prob_budgeted(&self, commit_idx: usize, work_budget: usize) -> (f64, usize);
     fn best_unconditional_probe(&self, work_budget: usize) -> Option<(usize, f64, f64)>;
+    fn best_unconditional_probe_with_ops(
+        &self,
+        work_budget: usize,
+    ) -> Option<(usize, f64, f64, usize)>;
     fn all_candidate_eigs(&self) -> Vec<(usize, f64)>;
+    fn all_candidate_eigs_budgeted(&self, work_budget: usize) -> (Vec<(usize, f64)>, usize);
     fn reduced_candidate_eigs(&self, leaf_budget: usize) -> (Vec<(usize, f64)>, usize);
     fn leaf_work_all(&self) -> usize;
     fn leaf_work_reduced(&self) -> usize;
@@ -194,11 +203,30 @@ impl LookaheadEngine for PosteriorEngine {
     ) -> Result<(), PosteriorError> {
         PosteriorEngine::record_observation(self, commit_idx, failed)
     }
+    fn last_recompute_ops(&self) -> usize {
+        PosteriorEngine::last_recompute_ops(self)
+    }
+    fn estimated_recompute_ops(&self) -> usize {
+        PosteriorEngine::estimated_recompute_ops(self)
+    }
+    fn estimated_pred_prob_ops(&self) -> usize {
+        self.dag().num_candidates().max(1)
+    }
     fn predictive_fail_prob(&self, commit_idx: usize) -> f64 {
         self.marginal_fail_prob(commit_idx)
     }
-    fn best_unconditional_probe(&self, _work_budget: usize) -> Option<(usize, f64, f64)> {
-        self.select_best_single()
+    fn predictive_fail_prob_budgeted(&self, commit_idx: usize, work_budget: usize) -> (f64, usize) {
+        self.marginal_fail_prob_budgeted(commit_idx, work_budget)
+    }
+    fn best_unconditional_probe(&self, work_budget: usize) -> Option<(usize, f64, f64)> {
+        self.select_best_single_budgeted(work_budget)
+            .map(|(j, e, p, _)| (j, e, p))
+    }
+    fn best_unconditional_probe_with_ops(
+        &self,
+        work_budget: usize,
+    ) -> Option<(usize, f64, f64, usize)> {
+        self.select_best_single_budgeted(work_budget)
     }
     fn all_candidate_eigs(&self) -> Vec<(usize, f64)> {
         self.eig_all_candidates()
@@ -206,39 +234,18 @@ impl LookaheadEngine for PosteriorEngine {
             .map(|(j, eig, _)| (j, eig))
             .collect()
     }
+    fn all_candidate_eigs_budgeted(&self, work_budget: usize) -> (Vec<(usize, f64)>, usize) {
+        let (v, ops) = self.eig_candidates_budgeted(None, work_budget);
+        (v.into_iter().map(|(j, eig, _)| (j, eig)).collect(), ops)
+    }
     fn reduced_candidate_eigs(&self, leaf_budget: usize) -> (Vec<(usize, f64)>, usize) {
-        if self.dag().is_linear() {
-            let v = self.all_candidate_eigs();
-            let ops = v.len();
-            return (v, ops);
-        }
-        // General DAG: pick representative candidates (endpoints/midpoints + active top-mass) within leaf_budget.
-        let n = self.dag().len();
-        let active_h = self.active_hypothesis_count().max(1);
-        let max_cands = (leaf_budget / active_h).max(1);
-        let mut cands: Vec<usize> = (1..n).filter(|&c| !self.is_untestable(c)).collect();
-        if cands.len() > max_cands {
-            // Subsample evenly across topological order plus top-posterior commits.
-            let step = (cands.len() / max_cands).max(1);
-            let mut picked: Vec<usize> = cands.iter().step_by(step).copied().collect();
-            for (c, _) in self.top_k_credible(max_cands.min(16)) {
-                if !self.is_untestable(c) && !picked.contains(&c) {
-                    picked.push(c);
-                }
-            }
-            picked.truncate(max_cands);
-            picked.sort_unstable();
-            cands = picked;
-        }
-        let all = self.eig_all_candidates();
-        let mut out = Vec::with_capacity(cands.len());
-        for (j, eig, _) in all {
-            if cands.binary_search(&j).is_ok() {
-                out.push((j, eig));
-            }
-        }
-        let ops = out.len().saturating_mul(active_h);
-        (out, ops)
+        let hint = if self.dag().is_linear() {
+            None
+        } else {
+            Some(128)
+        };
+        let (v, ops) = self.eig_candidates_budgeted(hint, leaf_budget);
+        (v.into_iter().map(|(j, eig, _)| (j, eig)).collect(), ops)
     }
     fn leaf_work_all(&self) -> usize {
         let m = self.dag().num_candidates();
@@ -285,60 +292,63 @@ impl LookaheadEngine for MultiFaultEngine {
     ) -> Result<(), PosteriorError> {
         MultiFaultEngine::record_observation(self, commit_idx, failed)
     }
+    fn last_recompute_ops(&self) -> usize {
+        MultiFaultEngine::last_recompute_ops(self)
+    }
+    fn estimated_recompute_ops(&self) -> usize {
+        MultiFaultEngine::estimated_recompute_ops(self)
+    }
+    fn estimated_pred_prob_ops(&self) -> usize {
+        self.estimated_ops_per_candidate()
+    }
     fn predictive_fail_prob(&self, commit_idx: usize) -> f64 {
         self.predictive_fail_prob_at(commit_idx)
     }
+    fn predictive_fail_prob_budgeted(&self, commit_idx: usize, work_budget: usize) -> (f64, usize) {
+        self.predictive_fail_prob_at_budgeted(commit_idx, work_budget)
+    }
     fn best_unconditional_probe(&self, work_budget: usize) -> Option<(usize, f64, f64)> {
-        self.select_best_probe_budgeted(work_budget)
+        self.select_best_probe_budgeted_with_ops(work_budget)
+            .map(|(j, e, p, _)| (j, e, p))
+    }
+    fn best_unconditional_probe_with_ops(
+        &self,
+        work_budget: usize,
+    ) -> Option<(usize, f64, f64, usize)> {
+        self.select_best_probe_budgeted_with_ops(work_budget)
     }
     fn all_candidate_eigs(&self) -> Vec<(usize, f64)> {
         let n = self.dag().len();
-        let mut out = Vec::with_capacity(n.saturating_sub(1));
-        for j in 1..n {
-            if !self.is_untestable(j) {
-                let (_, eig) = self.score_probe_exact(j);
-                out.push((j, eig));
-            }
-        }
-        out
+        let cands: Vec<usize> = (1..n).filter(|&j| !self.is_untestable(j)).collect();
+        let (scored, _) = self.score_candidates_budgeted(cands, usize::MAX);
+        scored.into_iter().map(|(j, eig, _)| (j, eig)).collect()
+    }
+    fn all_candidate_eigs_budgeted(&self, work_budget: usize) -> (Vec<(usize, f64)>, usize) {
+        let n = self.dag().len();
+        let cands: Vec<usize> = (1..n).filter(|&j| !self.is_untestable(j)).collect();
+        let (scored, ops) = self.score_candidates_budgeted(cands, work_budget);
+        (
+            scored.into_iter().map(|(j, eig, _)| (j, eig)).collect(),
+            ops,
+        )
     }
     fn reduced_candidate_eigs(&self, leaf_budget: usize) -> (Vec<(usize, f64)>, usize) {
-        let mut cands = self.representative_candidates();
-        if cands.is_empty() {
-            return (Vec::new(), 0);
-        }
-        let raw_h = self.active_hypothesis_count().max(1);
-        let eff_h = raw_h.min((leaf_budget / cands.len().max(1)).max(1));
-        // If even 1 hypothesis per candidate would exceed leaf_budget, cap candidate count.
-        if cands.len() > leaf_budget.max(1) {
-            cands.truncate(leaf_budget.max(1));
-        }
-        // When `cands.len() * raw_h <= leaf_budget`, score each representative exactly;
-        // otherwise delegate to budgeted selector so work never exceeds `leaf_budget`.
-        if cands.len().saturating_mul(raw_h) <= leaf_budget {
-            let mut out = Vec::with_capacity(cands.len());
-            for j in cands {
-                let (_, eig) = self.score_probe_exact(j);
-                out.push((j, eig));
-            }
-            let ops = out.len().saturating_mul(raw_h);
-            (out, ops)
-        } else if let Some((best_j, best_eig, _)) = self.select_best_probe_budgeted(leaf_budget) {
-            let ops = cands.len().saturating_mul(eff_h).min(leaf_budget);
-            (vec![(best_j, best_eig)], ops)
-        } else {
-            (Vec::new(), 0)
-        }
+        let reps = self.representative_candidates();
+        let (scored, ops) = self.score_candidates_budgeted(reps, leaf_budget);
+        (
+            scored.into_iter().map(|(j, eig, _)| (j, eig)).collect(),
+            ops,
+        )
     }
     fn leaf_work_all(&self) -> usize {
         self.dag()
             .num_candidates()
-            .saturating_mul(self.active_hypothesis_count().max(1))
+            .saturating_mul(self.estimated_ops_per_candidate())
     }
     fn leaf_work_reduced(&self) -> usize {
         self.representative_candidates()
             .len()
-            .saturating_mul(self.active_hypothesis_count().max(1))
+            .saturating_mul(self.estimated_ops_per_candidate())
     }
     fn recommend_modal_batch(&self, slots: usize) -> Vec<StepRecommendation> {
         MultiFaultEngine::recommend_next_batch(self, slots)
@@ -393,80 +403,148 @@ fn select_hedged_probe_inner<E: LookaheadEngine>(
 
     if s == 0 {
         let w_all = engine.leaf_work_all();
-        let (idx, eig, _) = engine.best_unconditional_probe(budget)?;
+        let (idx, eig, _, ops) = engine.best_unconditional_probe_with_ops(budget)?;
         let tier = if w_all <= budget { 1 } else { 2 };
-        return Some((idx, eig, tier, w_all.min(budget)));
+        return Some((idx, eig, tier, ops));
     }
 
     let w_all = engine.leaf_work_all().max(1);
     let w_red = engine.leaf_work_reduced().max(1);
+    let p_cost = engine.estimated_pred_prob_ops().max(1);
+    let step_recomp = engine.estimated_recompute_ops().max(1);
 
-    // Tier 1: Exact 2^s tree over all testable commits.
+    // Tier 1 & Tier 2: Exact 2^s outcome tree when tree expansion + leaf scoring fit in `budget`.
     if s <= MAX_EXACT_TREE_DEPTH {
         let leaves = 1usize << s;
-        if leaves.saturating_mul(w_all) <= budget {
+        let internal_nodes = leaves - 1;
+        let internal_edges = leaves.saturating_mul(2).saturating_sub(2);
+        let tree_overhead = internal_nodes
+            .saturating_mul(p_cost)
+            .saturating_add(internal_edges.saturating_mul(step_recomp));
+
+        if tree_overhead.saturating_add(leaves.saturating_mul(w_all)) <= budget {
             let mut scores = vec![0.0_f64; n];
             let mut total_ops = 0usize;
+            let mut leaves_left = leaves;
             eval_exact_tree(
                 engine,
                 in_flight,
                 1.0,
                 false,
                 zero_converged_branches,
-                budget / leaves.max(1),
+                budget,
+                &mut leaves_left,
                 &mut scores,
                 &mut total_ops,
             );
-            return pick_best_from_scores(engine, &scores)
-                .map(|(j, eig)| (j, eig, 1, total_ops.min(budget)));
+            return pick_best_from_scores(engine, &scores).map(|(j, eig)| (j, eig, 1, total_ops));
         }
-        // Tier 2: Exact 2^s tree over block-representative candidates.
-        if leaves.saturating_mul(w_red) <= budget {
+
+        if tree_overhead.saturating_add(leaves.saturating_mul(w_red)) <= budget {
             let mut scores = vec![0.0_f64; n];
             let mut total_ops = 0usize;
+            let mut leaves_left = leaves;
             eval_exact_tree(
                 engine,
                 in_flight,
                 1.0,
                 true,
                 zero_converged_branches,
-                budget / leaves.max(1),
+                budget,
+                &mut leaves_left,
                 &mut scores,
                 &mut total_ops,
             );
-            return pick_best_from_scores(engine, &scores)
-                .map(|(j, eig)| (j, eig, 2, total_ops.min(budget)));
+            return pick_best_from_scores(engine, &scores).map(|(j, eig)| (j, eig, 2, total_ops));
         }
     }
 
     // Tier 3: Deterministic chained-SplitMix64 posterior-predictive trajectory fallback.
-    // Strictly enforces `num_traj * leaf_budget <= budget` even when `w_red > budget`.
-    let num_traj = if w_red <= budget {
-        (budget / w_red).clamp(1, 16)
+    // Accounts faithfully for predictive lookups, clone+recomputes, and leaf EIG scoring,
+    // reducing trajectories (including below 4) and conditioned steps whenever required to
+    // stay strictly within `budget` without clamping reported `work_ops`.
+    let step_cost = p_cost.saturating_add(step_recomp);
+    let one_traj_full_sim = s.saturating_mul(step_cost);
+    let min_leaf_budget = w_red.min((budget / 4).max(1)).max(1);
+
+    let num_traj = if one_traj_full_sim.saturating_add(w_red) <= budget {
+        (budget / one_traj_full_sim.saturating_add(w_red)).clamp(1, 16)
+    } else if one_traj_full_sim.saturating_add(min_leaf_budget) <= budget {
+        (budget / one_traj_full_sim.saturating_add(min_leaf_budget)).clamp(1, 16)
+    } else if step_cost.saturating_add(min_leaf_budget) <= budget {
+        (budget / step_cost.saturating_add(min_leaf_budget)).clamp(1, 4)
     } else {
-        4.min(budget).max(1)
+        let (idx, eig, _, ops) = engine.best_unconditional_probe_with_ops(budget)?;
+        return Some((idx, eig, 3, ops));
     };
-    let leaf_budget = (budget / num_traj).max(1);
+
     let mut scores = vec![0.0_f64; n];
     let mut total_ops = 0usize;
     let mut valid_trajs = 0usize;
 
     for r in 0..num_traj {
+        let remaining_total = budget.saturating_sub(total_ops);
+        if remaining_total == 0 {
+            break;
+        }
+        let rem_trajs = num_traj - r;
+        let traj_budget = (remaining_total / rem_trajs).max(1);
+        let traj_leaf_reserve = w_red.min((traj_budget / 2).max(1)).max(1);
+        let mut traj_used = 0usize;
+
         let traj_seed = derive_trajectory_seed(base_seed, wave_step, r as u64);
         let mut rng = LocalRng::new(traj_seed);
         let mut sim = engine.clone();
         let mut ok = true;
+
         for &c_idx in in_flight {
             if zero_converged_branches && sim.is_converged() {
                 break;
             }
-            let pf = sim.predictive_fail_prob(c_idx);
-            let fail_draw = rng.next_f64() < pf;
-            if sim.record_observation(c_idx, fail_draw).is_err()
-                && sim.record_observation(c_idx, !fail_draw).is_err()
+            let est_next_recomp = sim.estimated_recompute_ops();
+            let est_next_p = sim.estimated_pred_prob_ops().min(traj_budget);
+            let need_for_step = est_next_p
+                .saturating_add(est_next_recomp)
+                .saturating_add(traj_leaf_reserve);
+            if traj_used.saturating_add(need_for_step) > traj_budget
+                || total_ops.saturating_add(need_for_step) > budget
             {
-                ok = false;
                 break;
+            }
+            let p_budget = budget
+                .saturating_sub(total_ops)
+                .saturating_sub(est_next_recomp)
+                .saturating_sub(traj_leaf_reserve)
+                .max(1);
+            let (pf, p_ops) = sim.predictive_fail_prob_budgeted(c_idx, p_budget);
+            total_ops = total_ops.saturating_add(p_ops);
+            traj_used = traj_used.saturating_add(p_ops);
+
+            let fail_draw = rng.next_f64() < pf;
+            if sim.record_observation(c_idx, fail_draw).is_ok() {
+                let rops = sim.last_recompute_ops();
+                total_ops = total_ops.saturating_add(rops);
+                traj_used = traj_used.saturating_add(rops);
+            } else {
+                let rops1 = sim.last_recompute_ops();
+                total_ops = total_ops.saturating_add(rops1);
+                traj_used = traj_used.saturating_add(rops1);
+                let est2 = sim.estimated_recompute_ops();
+                if total_ops.saturating_add(est2).saturating_add(1) > budget {
+                    ok = false;
+                    break;
+                }
+                if sim.record_observation(c_idx, !fail_draw).is_ok() {
+                    let rops2 = sim.last_recompute_ops();
+                    total_ops = total_ops.saturating_add(rops2);
+                    traj_used = traj_used.saturating_add(rops2);
+                } else {
+                    let rops2 = sim.last_recompute_ops();
+                    total_ops = total_ops.saturating_add(rops2);
+                    traj_used = traj_used.saturating_add(rops2);
+                    ok = false;
+                    break;
+                }
             }
         }
         if !ok {
@@ -476,7 +554,13 @@ fn select_hedged_probe_inner<E: LookaheadEngine>(
         if zero_converged_branches && sim.is_converged() {
             continue;
         }
-        let (eigs, ops) = sim.reduced_candidate_eigs(leaf_budget);
+        let leaf_avail = budget
+            .saturating_sub(total_ops)
+            .min(traj_budget.saturating_sub(traj_used));
+        if leaf_avail == 0 {
+            continue;
+        }
+        let (eigs, ops) = sim.reduced_candidate_eigs(leaf_avail);
         total_ops = total_ops.saturating_add(ops);
         for (j, eig) in eigs {
             scores[j] += eig;
@@ -484,14 +568,18 @@ fn select_hedged_probe_inner<E: LookaheadEngine>(
     }
 
     if valid_trajs == 0 {
-        let (idx, eig, _) = engine.best_unconditional_probe(leaf_budget)?;
-        return Some((idx, eig, 3, total_ops.min(budget)));
+        let rem = budget.saturating_sub(total_ops);
+        if rem > 0 {
+            let (idx, eig, _, ops) = engine.best_unconditional_probe_with_ops(rem)?;
+            return Some((idx, eig, 3, total_ops.saturating_add(ops)));
+        }
+        return pick_best_from_scores(engine, &scores).map(|(j, eig)| (j, eig, 3, total_ops));
     }
     let inv = 1.0 / (valid_trajs as f64);
     for v in &mut scores {
         *v *= inv;
     }
-    pick_best_from_scores(engine, &scores).map(|(j, eig)| (j, eig, 3, total_ops.min(budget)))
+    pick_best_from_scores(engine, &scores).map(|(j, eig)| (j, eig, 3, total_ops))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -501,62 +589,105 @@ fn eval_exact_tree<E: LookaheadEngine>(
     branch_prob: f64,
     reduced: bool,
     zero_converged_branches: bool,
-    leaf_budget: usize,
+    total_budget: usize,
+    leaves_left: &mut usize,
     scores: &mut [f64],
     total_ops: &mut usize,
 ) {
+    let sub_leaves = 1usize << remaining_in_flight.len();
     if branch_prob <= 0.0 || (zero_converged_branches && engine.is_converged()) {
+        *leaves_left = leaves_left.saturating_sub(sub_leaves);
         return;
     }
     let Some((&first, rest)) = remaining_in_flight.split_first() else {
-        if reduced {
-            let (eigs, ops) = engine.reduced_candidate_eigs(leaf_budget);
-            *total_ops = total_ops.saturating_add(ops);
-            for (j, eig) in eigs {
-                scores[j] += branch_prob * eig;
-            }
+        let rem = total_budget.saturating_sub(*total_ops);
+        let share = if *leaves_left <= 1 {
+            rem
         } else {
-            let eigs = engine.all_candidate_eigs();
-            *total_ops = total_ops.saturating_add(engine.leaf_work_all());
-            for (j, eig) in eigs {
-                scores[j] += branch_prob * eig;
-            }
+            (rem / *leaves_left).max(1).min(rem)
+        };
+        *leaves_left = leaves_left.saturating_sub(1);
+        if rem == 0 {
+            return;
+        }
+        let (eigs, ops) = if reduced {
+            engine.reduced_candidate_eigs(share)
+        } else {
+            engine.all_candidate_eigs_budgeted(share)
+        };
+        *total_ops = total_ops.saturating_add(ops);
+        for (j, eig) in eigs {
+            scores[j] += branch_prob * eig;
         }
         return;
     };
 
-    let p_fail = engine.predictive_fail_prob(first);
+    let rem = total_budget.saturating_sub(*total_ops);
+    if rem == 0 {
+        *leaves_left = leaves_left.saturating_sub(sub_leaves);
+        return;
+    }
+    let est_recomp = engine.estimated_recompute_ops();
+    let p_budget = rem.saturating_sub(est_recomp).max(1).min(rem);
+    let (p_fail, p_ops) = engine.predictive_fail_prob_budgeted(first, p_budget);
+    *total_ops = total_ops.saturating_add(p_ops);
     let p_pass = (1.0 - p_fail).max(0.0);
+    let child_leaves = 1usize << rest.len();
 
     if p_fail > 0.0 {
-        let mut fail_eng = engine.clone();
-        if fail_eng.record_observation(first, true).is_ok() {
-            eval_exact_tree(
-                &fail_eng,
-                rest,
-                branch_prob * p_fail,
-                reduced,
-                zero_converged_branches,
-                leaf_budget,
-                scores,
-                total_ops,
-            );
+        let need_recomp = engine.estimated_recompute_ops();
+        if total_ops.saturating_add(need_recomp) <= total_budget {
+            let mut fail_eng = engine.clone();
+            let res = fail_eng.record_observation(first, true);
+            *total_ops = total_ops.saturating_add(fail_eng.last_recompute_ops());
+            if res.is_ok() {
+                eval_exact_tree(
+                    &fail_eng,
+                    rest,
+                    branch_prob * p_fail,
+                    reduced,
+                    zero_converged_branches,
+                    total_budget,
+                    leaves_left,
+                    scores,
+                    total_ops,
+                );
+            } else {
+                *leaves_left = leaves_left.saturating_sub(child_leaves);
+            }
+        } else {
+            *leaves_left = leaves_left.saturating_sub(child_leaves);
         }
+    } else {
+        *leaves_left = leaves_left.saturating_sub(child_leaves);
     }
+
     if p_pass > 0.0 {
-        let mut pass_eng = engine.clone();
-        if pass_eng.record_observation(first, false).is_ok() {
-            eval_exact_tree(
-                &pass_eng,
-                rest,
-                branch_prob * p_pass,
-                reduced,
-                zero_converged_branches,
-                leaf_budget,
-                scores,
-                total_ops,
-            );
+        let need_recomp = engine.estimated_recompute_ops();
+        if total_ops.saturating_add(need_recomp) <= total_budget {
+            let mut pass_eng = engine.clone();
+            let res = pass_eng.record_observation(first, false);
+            *total_ops = total_ops.saturating_add(pass_eng.last_recompute_ops());
+            if res.is_ok() {
+                eval_exact_tree(
+                    &pass_eng,
+                    rest,
+                    branch_prob * p_pass,
+                    reduced,
+                    zero_converged_branches,
+                    total_budget,
+                    leaves_left,
+                    scores,
+                    total_ops,
+                );
+            } else {
+                *leaves_left = leaves_left.saturating_sub(child_leaves);
+            }
+        } else {
+            *leaves_left = leaves_left.saturating_sub(child_leaves);
         }
+    } else {
+        *leaves_left = leaves_left.saturating_sub(child_leaves);
     }
 }
 

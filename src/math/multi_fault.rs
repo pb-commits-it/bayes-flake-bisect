@@ -194,6 +194,8 @@ pub struct MultiFaultSummary {
 #[derive(Clone, Debug)]
 pub(crate) struct ObsBlock {
     pub(crate) members: Vec<usize>,
+    /// Bitset over commit indices `0..n` for members of this block (general DAGs only).
+    pub(crate) member_bits: Vec<u64>,
     /// Tested-descendant bitmask over sorted `tested_commits` (general DAGs).
     pub(crate) mask: Vec<u64>,
     /// Direct observations at block's right endpoint (linear) or pooled descendant totals.
@@ -231,6 +233,10 @@ pub(crate) struct TwoFaultBlockEntry {
     pub(crate) v: usize,
     pub(crate) kind: TwoFaultPairKind,
     pub(crate) mult: u64,
+    /// Number of ordered pairs `(a in u, b in v)` with `a ≺ b`.
+    pub(crate) ord_uv_mult: u64,
+    /// Number of ordered pairs `(a in u, b in v)` with `b ≺ a`.
+    pub(crate) ord_vu_mult: u64,
     pub(crate) prob: f64,
     /// Predictive rates:
     /// - Ordered: `[p0, p1, p2, 0.0]`
@@ -291,6 +297,7 @@ pub struct MultiFaultEngine {
     pub(crate) verdict: ModelVerdict,
     pub(crate) winning_model: FaultModel,
     pub(crate) map_hypothesis: MultiFaultHypothesis,
+    pub(crate) last_recompute_ops: usize,
 }
 
 #[inline]
@@ -468,6 +475,7 @@ impl MultiFaultEngine {
                 regime_counts: Vec::new(),
                 incomparable_pair: false,
             },
+            last_recompute_ops: 0,
         };
         engine.recompute(0)?;
         Ok(engine)
@@ -858,6 +866,7 @@ impl MultiFaultEngine {
                 }
                 self.blocks.push(ObsBlock {
                     members,
+                    member_bits: Vec::new(),
                     mask: Vec::new(),
                     direct_fails: self.fails[t],
                     direct_passes: self.passes[t],
@@ -874,6 +883,7 @@ impl MultiFaultEngine {
                 }
                 self.blocks.push(ObsBlock {
                     members,
+                    member_bits: Vec::new(),
                     mask: Vec::new(),
                     direct_fails: 0,
                     direct_passes: 0,
@@ -906,6 +916,7 @@ impl MultiFaultEngine {
         let mut raw_blocks: Vec<(Vec<u64>, Vec<usize>)> = by_mask.into_iter().collect();
         raw_blocks.sort_by_key(|(_, mems)| mems[0]);
 
+        let wpn = self.dag.words_per_node();
         for (b_idx, (mask, members)) in raw_blocks.into_iter().enumerate() {
             let mut df = 0u64;
             let mut ds = 0u64;
@@ -915,11 +926,14 @@ impl MultiFaultEngine {
                     ds += self.passes[j];
                 }
             }
+            let mut member_bits = vec![0u64; wpn];
             for &c in &members {
                 self.block_of[c] = b_idx;
+                member_bits[c / 64] |= 1u64 << (c % 64);
             }
             self.blocks.push(ObsBlock {
                 members,
+                member_bits,
                 mask,
                 direct_fails: 0,
                 direct_passes: 0,
@@ -970,14 +984,35 @@ impl MultiFaultEngine {
         let base_lb1 = ln_beta(a1, b1);
         let base_lb0 = prior.background_noise.map(|(a0, b0)| ln_beta(a0, b0));
 
+        let n = self.dag.len();
+        let wpn = self.dag.words_per_node();
+        let mut recomp_ops = if self.dag.is_linear() {
+            n
+        } else {
+            n.saturating_mul(sorted_tested.len().max(1))
+        };
+
         // 1. Evaluate Single (always evaluated as baseline for Bayes factors & fallback exploration).
         self.recompute_single(a1, b1, base_lb1, base_lb0);
+        recomp_ops = recomp_ops.saturating_add(k);
 
         // 2. Evaluate TwoFault if applicable & requested.
         let eval_tf = self.two_fault_applicable
             && matches!(self.config.model, FaultModel::TwoFault | FaultModel::Auto);
         if eval_tf {
             self.recompute_two_fault(&sorted_tested, a1, b1, base_lb1, base_lb0);
+            let pair_loops = k.saturating_mul(k.saturating_sub(1)) / 2;
+            if self.dag.is_linear() {
+                recomp_ops = recomp_ops.saturating_add(pair_loops);
+            } else {
+                recomp_ops = recomp_ops.saturating_add(
+                    n.saturating_sub(1)
+                        .saturating_mul(k.saturating_sub(1))
+                        .saturating_mul(wpn),
+                );
+                recomp_ops = recomp_ops
+                    .saturating_add(pair_loops.saturating_mul(sorted_tested.len().max(1)));
+            }
         } else {
             self.two_fault_entries.clear();
             self.log_ev[1] = f64::NEG_INFINITY;
@@ -991,10 +1026,22 @@ impl MultiFaultEngine {
             );
         if eval_fr {
             self.recompute_fix_regress(a1, b1, base_lb1, base_lb0);
+            let triple_loops = k
+                .saturating_mul(k.saturating_sub(1))
+                .saturating_mul(k.saturating_sub(2))
+                / 6;
+            recomp_ops = recomp_ops.saturating_add(triple_loops);
         } else {
             self.fix_regress_entries.clear();
             self.log_ev[2] = f64::NEG_INFINITY;
         }
+
+        self.last_recompute_ops = recomp_ops
+            .saturating_add(k)
+            .saturating_add(self.single_entries.len())
+            .saturating_add(self.two_fault_entries.len())
+            .saturating_add(self.fix_regress_entries.len())
+            .max(1);
 
         // Zero-noise contradiction check across all active models (including when Single +
         // all active multi-fault models have -inf evidence, e.g., 3 independent branch faults
@@ -1136,6 +1183,8 @@ impl MultiFaultEngine {
                             v,
                             kind: TwoFaultPairKind::Ordered,
                             mult,
+                            ord_uv_mult: mult,
+                            ord_vu_mult: 0,
                             prob: 0.0,
                             rates: [
                                 pred_p0(prior, f0, s0),
@@ -1150,34 +1199,34 @@ impl MultiFaultEngine {
                 }
             }
         } else {
-            // General merge DAG: count exact (u ≺ v, v ≺ u, incomparable) multiplicities per block pair.
+            // General merge DAG: count exact (u ≺ v, v ≺ u, incomparable) multiplicities per block pair
+            // via packed bitset intersection (`O(N * K * N/64)` instead of `O(N^2)`).
             let n = self.dag.len();
             let mut mult_ord_uv = vec![0u64; k * k];
-            let mut mult_incomp = vec![0u64; k * k];
-            for a in 1..n {
-                let bu = self.block_of[a];
-                for b in (a + 1)..n {
-                    let bv = self.block_of[b];
-                    if bu == bv {
-                        // Same observation block => identical tested-descendant masks => n1 == 0 / n10 == n01 == 0.
+            for b in 1..n {
+                let bv = self.block_of[b];
+                let anc_b = self.dag.ancestors_words(b);
+                for (u, blk_u) in self.blocks.iter().enumerate() {
+                    if u == bv {
+                        // Same observation block => identical tested-descendant masks => unidentifiable.
                         continue;
                     }
-                    if self.dag.is_ancestor(a, b) {
-                        mult_ord_uv[bu * k + bv] += 1;
-                    } else if self.dag.is_ancestor(b, a) {
-                        mult_ord_uv[bv * k + bu] += 1;
-                    } else {
-                        let (lo, hi) = if bu < bv { (bu, bv) } else { (bv, bu) };
-                        mult_incomp[lo * k + hi] += 1;
+                    let mb = &blk_u.member_bits;
+                    let mut cnt = 0u64;
+                    for (&a, &m) in anc_b.iter().zip(mb.iter()) {
+                        cnt += (a & m).count_ones() as u64;
                     }
+                    mult_ord_uv[u * k + bv] += cnt;
                 }
             }
 
             for u in 0..k {
+                let wu = self.blocks[u].members.len() as u64;
                 for v in (u + 1)..k {
+                    let wv = self.blocks[v].members.len() as u64;
                     let m_uv = mult_ord_uv[u * k + v];
                     let m_vu = mult_ord_uv[v * k + u];
-                    let m_inc = mult_incomp[u * k + v];
+                    let m_inc = (wu * wv).saturating_sub(m_uv + m_vu);
                     if m_uv == 0 && m_vu == 0 && m_inc == 0 {
                         continue;
                     }
@@ -1233,6 +1282,8 @@ impl MultiFaultEngine {
                                     v,
                                     kind: TwoFaultPairKind::Ordered,
                                     mult: m_uv,
+                                    ord_uv_mult: m_uv,
+                                    ord_vu_mult: 0,
                                     prob: 0.0,
                                     rates: [
                                         pred_p0(prior, f00, s00),
@@ -1265,6 +1316,8 @@ impl MultiFaultEngine {
                                     v: u,
                                     kind: TwoFaultPairKind::Ordered,
                                     mult: m_vu,
+                                    ord_uv_mult: m_vu,
+                                    ord_vu_mult: 0,
                                     prob: 0.0,
                                     rates: [
                                         pred_p0(prior, f00, s00),
@@ -1298,6 +1351,8 @@ impl MultiFaultEngine {
                                     v,
                                     kind: TwoFaultPairKind::Incomparable,
                                     mult: m_inc,
+                                    ord_uv_mult: m_uv,
+                                    ord_vu_mult: m_vu,
                                     prob: 0.0,
                                     rates: [
                                         pred_p0(prior, f00, s00),
@@ -2105,16 +2160,122 @@ impl MultiFaultEngine {
         self.single_entries.len() + self.two_fault_entries.len() + self.fix_regress_entries.len()
     }
 
-    /// Computes exact 1-step probe selection (`(commit_idx, score_bits, predictive_p_fail)`)
-    /// respecting a hard `work_budget` cap on hypothesis-candidate evaluations.
-    pub fn select_best_probe(&self) -> Option<(usize, f64, f64)> {
-        self.select_best_probe_budgeted(BASE_EIG_WORK_BUDGET)
+    pub(crate) fn last_recompute_ops(&self) -> usize {
+        self.last_recompute_ops.max(1)
     }
 
-    pub(crate) fn select_best_probe_budgeted(
+    /// Conservative upper bound on operations required by a single next `record_observation` recompute.
+    pub(crate) fn estimated_recompute_ops(&self) -> usize {
+        let n = self.dag.len();
+        let m = self.dag.num_candidates();
+        let k = self.blocks.len().max(1);
+        let t_next = self.tested_commits.len().saturating_add(1);
+        let est = if self.dag.is_linear() {
+            let k_next = k.saturating_add(1).min(m);
+            let mut ops = n.saturating_add(k_next);
+            if self.two_fault_applicable
+                && matches!(self.config.model, FaultModel::TwoFault | FaultModel::Auto)
+                && k_next <= self.config.max_two_fault_blocks
+            {
+                ops = ops.saturating_add(k_next.saturating_mul(k_next.saturating_sub(1)) / 2);
+            }
+            if self.fix_regress_applicable
+                && matches!(
+                    self.config.model,
+                    FaultModel::FixAndRegress | FaultModel::Auto
+                )
+                && k_next <= self.config.max_fix_regress_blocks
+            {
+                ops = ops.saturating_add(
+                    k_next
+                        .saturating_mul(k_next.saturating_sub(1))
+                        .saturating_mul(k_next.saturating_sub(2))
+                        / 6,
+                );
+            }
+            ops.saturating_add(k_next)
+                .saturating_add(self.active_hypothesis_count())
+        } else {
+            let wpn = self.dag.words_per_node().max(1);
+            let k_next = k.saturating_mul(2).min(m);
+            let mut ops = n.saturating_mul(t_next).saturating_add(k_next);
+            if self.two_fault_applicable
+                && matches!(self.config.model, FaultModel::TwoFault | FaultModel::Auto)
+                && k_next <= self.config.max_two_fault_blocks
+            {
+                ops = ops.saturating_add(
+                    m.saturating_mul(k_next.saturating_sub(1))
+                        .saturating_mul(wpn),
+                );
+                let pairs = k_next.saturating_mul(k_next.saturating_sub(1)) / 2;
+                ops = ops.saturating_add(pairs.saturating_mul(t_next));
+            }
+            ops.saturating_add(k_next)
+                .saturating_add(self.active_hypothesis_count())
+        };
+        est.max(self.last_recompute_ops).max(1)
+    }
+
+    /// Upper bound on exact inner-loop operations required to score one candidate commit `j`
+    /// across all active models (including general-DAG bitset scans and mixed block-pair walks).
+    pub(crate) fn estimated_ops_per_candidate(&self) -> usize {
+        let k = self.blocks.len().max(1);
+        let is_lin = self.dag.is_linear();
+        let wpn = if is_lin {
+            0
+        } else {
+            self.dag.words_per_node().max(1)
+        };
+        let mut ops = if is_lin { 1 } else { k.saturating_mul(wpn) };
+        if self.model_post[0] > 0.0 {
+            ops = ops.saturating_add(self.single_entries.len());
+        }
+        if self.model_post[1] > 0.0 {
+            if is_lin {
+                ops = ops.saturating_add(self.two_fault_entries.len());
+            } else {
+                for e in &self.two_fault_entries {
+                    ops = ops.saturating_add(1);
+                    let wu = self.blocks[e.u].members.len();
+                    let wv = self.blocks[e.v].members.len();
+                    if e.mult != (wu as u64).saturating_mul(wv as u64) {
+                        match e.kind {
+                            TwoFaultPairKind::Ordered => {
+                                ops = ops.saturating_add(wv.saturating_add(1).saturating_mul(wpn));
+                            }
+                            TwoFaultPairKind::Incomparable => {
+                                if e.ord_uv_mult > 0 {
+                                    ops = ops
+                                        .saturating_add(wv.saturating_add(1).saturating_mul(wpn));
+                                }
+                                if e.ord_vu_mult > 0 {
+                                    ops = ops
+                                        .saturating_add(wu.saturating_add(1).saturating_mul(wpn));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if self.model_post[2] > 0.0 {
+            ops = ops.saturating_add(self.fix_regress_entries.len());
+        }
+        ops.max(1)
+    }
+
+    /// Computes exact 1-step probe selection (`(commit_idx, score_bits, predictive_p_fail)`)
+    /// respecting a hard `work_budget` cap on inner-loop operations.
+    pub fn select_best_probe(&self) -> Option<(usize, f64, f64)> {
+        self.select_best_probe_budgeted_with_ops(BASE_EIG_WORK_BUDGET)
+            .map(|(j, s, p, _)| (j, s, p))
+    }
+
+    pub(crate) fn select_best_probe_budgeted_with_ops(
         &self,
         work_budget: usize,
-    ) -> Option<(usize, f64, f64)> {
+    ) -> Option<(usize, f64, f64, usize)> {
+        let budget = work_budget.max(1);
         let n = self.dag.len();
         let m = self.dag.num_candidates();
 
@@ -2131,12 +2292,15 @@ impl MultiFaultEngine {
                 FaultModel::Auto | FaultModel::FixAndRegress
             )
             && self.dag.is_linear()
-            && self.log_bf_vs_single(FaultModel::FixAndRegress) < self.config.bf_threshold;
+            && self.log_bf_vs_single(FaultModel::FixAndRegress) < self.config.bf_threshold
+            && m.saturating_mul(2) < budget;
 
         if fr_active {
             let first_fail = (1..=m).find(|&c| self.fails[c] > 0);
             let last_fail = (1..=m).rev().find(|&c| self.fails[c] > 0);
             let tot_cand_obs: u64 = (1..=m).map(|c| self.fails[c] + self.passes[c]).sum();
+            let scan_ops = m;
+            let rem_budget = budget.saturating_sub(scan_ops).max(1);
             let min_obs_before_screen = if self.config.model == FaultModel::FixAndRegress {
                 2
             } else {
@@ -2156,8 +2320,9 @@ impl MultiFaultEngine {
                     }
                     if total_gap_passes < 8 {
                         if let Some((g, _)) = best_gap {
-                            let p_fail = self.predictive_fail_prob_at(g);
-                            return Some((g, 0.25, p_fail));
+                            let (p_fail, p_ops) =
+                                self.predictive_fail_prob_at_budgeted(g, rem_budget);
+                            return Some((g, 0.25, p_fail, scan_ops.saturating_add(p_ops)));
                         }
                     }
                 } else if self.fix_regress_entries.is_empty()
@@ -2193,8 +2358,8 @@ impl MultiFaultEngine {
                         }
                     }
                     if let Some((a, _)) = best_a {
-                        let p_fail = self.predictive_fail_prob_at(a);
-                        return Some((a, 0.25, p_fail));
+                        let (p_fail, p_ops) = self.predictive_fail_prob_at_budgeted(a, rem_budget);
+                        return Some((a, 0.25, p_fail, scan_ops.saturating_add(p_ops)));
                     }
                 }
             }
@@ -2205,33 +2370,136 @@ impl MultiFaultEngine {
             return None;
         }
 
-        let raw_h = self.active_hypothesis_count().max(1);
-        let cands = if all_testable.len().saturating_mul(raw_h) <= work_budget {
+        let per_cand_est = self.estimated_ops_per_candidate();
+        let cands = if all_testable.len().saturating_mul(per_cand_est) <= budget {
             all_testable
         } else {
             self.representative_candidates()
         };
+        let (scored, ops) = self.score_candidates_budgeted(cands, budget);
+        let mut best: Option<(usize, f64, f64)> = None;
+        for (j, score, pf) in scored {
+            let better = match best {
+                None => true,
+                Some((_, best_score, _)) => score > best_score + 1e-15,
+            };
+            if better {
+                best = Some((j, score, pf));
+            }
+        }
+        best.map(|(j, score, pf)| (j, score, pf, ops))
+    }
+
+    fn subsample_candidates_vec(&self, cands: &[usize], max_cands: usize) -> Vec<usize> {
+        if cands.len() <= max_cands {
+            return cands.to_vec();
+        }
+        let target = max_cands.max(1);
+        let mut picked = Vec::with_capacity(target);
+        if !self.untestable[self.bma_map_idx] && cands.binary_search(&self.bma_map_idx).is_ok() {
+            picked.push(self.bma_map_idx);
+        }
+        let step = (cands.len() / target).max(1);
+        for &c in cands.iter().step_by(step) {
+            if picked.len() >= target {
+                break;
+            }
+            if !picked.contains(&c) {
+                picked.push(c);
+            }
+        }
+        for &c in cands {
+            if picked.len() >= target {
+                break;
+            }
+            if !picked.contains(&c) {
+                picked.push(c);
+            }
+        }
+        picked.truncate(target);
+        picked.sort_unstable();
+        picked
+    }
+
+    fn compute_u_anc_j(&self, j: usize, u_anc_j: &mut [u64], ops: &mut usize) -> (u64, u64) {
+        let b_j = self.block_of[j];
+        if self.dag.is_linear() {
+            *ops = ops.saturating_add(1);
+            let lo_b = self.blocks[b_j].members[0];
+            let hi_b = *self.blocks[b_j].members.last().unwrap();
+            ((j - lo_b + 1) as u64, (hi_b - j) as u64)
+        } else {
+            let anc_j = self.dag.ancestors_words(j);
+            let wpn = self.dag.words_per_node();
+            for (u, blk) in self.blocks.iter().enumerate() {
+                let mut cnt = 0u64;
+                for (&a, &m) in anc_j.iter().zip(blk.member_bits.iter()) {
+                    cnt += (a & m).count_ones() as u64;
+                }
+                u_anc_j[u] = cnt;
+            }
+            *ops = ops.saturating_add(self.blocks.len().saturating_mul(wpn).max(1));
+            (0, 0)
+        }
+    }
+
+    /// Scores `cands` within a hard inner-loop operation cap (`ops <= work_budget`), returning
+    /// `(Vec<(commit_idx, eig_bits, p_fail)>, exact_ops)` with zero output clamping.
+    pub(crate) fn score_candidates_budgeted(
+        &self,
+        mut cands: Vec<usize>,
+        work_budget: usize,
+    ) -> (Vec<(usize, f64, f64)>, usize) {
+        let budget = work_budget.max(1);
         if cands.is_empty() {
-            return None;
+            return (Vec::new(), 0);
+        }
+        let k = self.blocks.len();
+        let is_lin = self.dag.is_linear();
+        let wpn = if is_lin {
+            0
+        } else {
+            self.dag.words_per_node().max(1)
+        };
+        let setup_per_cand = if is_lin {
+            1
+        } else {
+            k.saturating_mul(wpn).max(1)
+        };
+
+        if setup_per_cand.saturating_add(1) > budget {
+            // Budget is too small to perform even a single block-ancestry scan; return first candidate.
+            return (vec![(cands[0], 0.0, 0.5)], 1);
         }
 
-        // Enforce hard hypothesis truncation if `cands.len() * raw_h > work_budget`.
-        let max_h_per_leaf = (work_budget / cands.len().max(1)).max(1);
-        let s_idx = top_mass_indices(
-            &self.single_entries,
-            |e| e.prob,
-            max_h_per_leaf.min(self.single_entries.len()),
-        );
-        let tf_idx = top_mass_indices(
-            &self.two_fault_entries,
-            |e| e.prob,
-            max_h_per_leaf.min(self.two_fault_entries.len()),
-        );
-        let fr_idx = top_mass_indices(
-            &self.fix_regress_entries,
-            |e| e.prob,
-            max_h_per_leaf.min(self.fix_regress_entries.len()),
-        );
+        let max_cands = (budget / setup_per_cand.saturating_add(1)).max(1);
+        if cands.len() > max_cands {
+            cands = self.subsample_candidates_vec(&cands, max_cands);
+        }
+
+        let per_cand_total = (budget / cands.len().max(1)).max(setup_per_cand.saturating_add(1));
+        let per_cand_hyp = per_cand_total.saturating_sub(setup_per_cand);
+
+        let ns = if self.model_post[0] > 0.0 {
+            self.single_entries.len()
+        } else {
+            0
+        };
+        let ntf = if self.model_post[1] > 0.0 {
+            self.two_fault_entries.len()
+        } else {
+            0
+        };
+        let nfr = if self.model_post[2] > 0.0 {
+            self.fix_regress_entries.len()
+        } else {
+            0
+        };
+        let (s_cap, tf_cap, fr_cap) = allocate_model_caps(per_cand_hyp, ns, ntf, nfr);
+
+        let s_idx = top_mass_indices(&self.single_entries, |e| e.prob, s_cap);
+        let tf_idx = top_mass_indices(&self.two_fault_entries, |e| e.prob, tf_cap);
+        let fr_idx = top_mass_indices(&self.fix_regress_entries, |e| e.prob, fr_cap);
 
         let eval_s = self.model_post[0] > 0.0 && !s_idx.is_empty();
         let eval_tf = self.model_post[1] > 0.0 && !tf_idx.is_empty();
@@ -2254,40 +2522,51 @@ impl MultiFaultEngine {
             (0.0, 1.0)
         };
 
-        let k = self.blocks.len();
-        let mut u_anc_j = vec![0u64; k];
-        let mut best: Option<(usize, f64, f64)> = None;
+        let min_cand_ops = setup_per_cand
+            .saturating_add(if eval_s { s_idx.len() } else { 0 })
+            .saturating_add(if eval_tf { tf_idx.len() } else { 0 })
+            .saturating_add(if eval_fr { fr_idx.len() } else { 0 });
 
-        for j in cands {
+        let mut u_anc_j = vec![0u64; k];
+        let mut out = Vec::with_capacity(cands.len());
+        let mut ops = 0usize;
+
+        for (ci, &j) in cands.iter().enumerate() {
+            if !out.is_empty() && ops.saturating_add(min_cand_ops) > budget {
+                break;
+            }
+            let rem_cands = cands.len() - ci;
+            let cand_share = (budget.saturating_sub(ops) / rem_cands.max(1)).max(min_cand_ops);
+            let cand_limit = ops.saturating_add(cand_share).min(budget);
+
             let b_j = self.block_of[j];
-            let (in_j, out_j) = if self.dag.is_linear() {
-                let lo_b = self.blocks[b_j].members[0];
-                let hi_b = *self.blocks[b_j].members.last().unwrap();
-                ((j - lo_b + 1) as u64, (hi_b - j) as u64)
-            } else {
-                for (u, blk) in self.blocks.iter().enumerate() {
-                    let mut cnt = 0u64;
-                    for &c in &blk.members {
-                        if self.dag.is_ancestor(c, j) {
-                            cnt += 1;
-                        }
-                    }
-                    u_anc_j[u] = cnt;
-                }
-                (0, 0)
-            };
+            let (in_j, out_j) = self.compute_u_anc_j(j, &mut u_anc_j, &mut ops);
 
             let (wf1, eig1) = if eval_s {
+                ops = ops.saturating_add(s_idx.len());
                 self.eval_single_eig_at(j, b_j, in_j, out_j, &u_anc_j, &s_idx, s_scale, h1_0)
             } else {
                 (0.0, 0.0)
             };
+            let fr_reserve = if eval_fr { fr_idx.len() } else { 0 };
             let (wf2, eig2) = if eval_tf {
-                self.eval_two_fault_eig_at(j, b_j, in_j, out_j, &u_anc_j, &tf_idx, tf_scale, h2_0)
+                self.eval_two_fault_eig_at(
+                    j,
+                    b_j,
+                    in_j,
+                    out_j,
+                    &u_anc_j,
+                    &tf_idx,
+                    tf_scale,
+                    h2_0,
+                    &mut ops,
+                    cand_limit.saturating_sub(fr_reserve),
+                )
             } else {
                 (0.0, 0.0)
             };
             let (wf3, eig3) = if eval_fr {
+                ops = ops.saturating_add(fr_idx.len());
                 self.eval_fix_regress_eig_at(b_j, in_j, out_j, &fr_idx, fr_scale, h3_0)
             } else {
                 (0.0, 0.0)
@@ -2304,78 +2583,221 @@ impl MultiFaultEngine {
                 + self.model_post[1] * eig2
                 + self.model_post[2] * eig3;
 
-            let better = match best {
-                None => true,
-                Some((_, best_score, _)) => score > best_score + 1e-15,
-            };
-            if better {
-                best = Some((j, score, p_fail.clamp(0.0, 1.0)));
-            }
+            out.push((j, score, p_fail.clamp(0.0, 1.0)));
         }
-        best
+        (out, ops)
     }
 
     /// Evaluates exact `(marginal_p_fail, eig_bits)` of probing commit `j` under the active model mixture.
+    #[allow(dead_code)]
     pub(crate) fn score_probe_exact(&self, j: usize) -> (f64, f64) {
-        let k = self.blocks.len();
-        let b_j = self.block_of[j];
-        let mut u_anc_j = vec![0u64; k];
-        let (in_j, out_j) = if self.dag.is_linear() {
-            let lo_b = self.blocks[b_j].members[0];
-            let hi_b = *self.blocks[b_j].members.last().unwrap();
-            ((j - lo_b + 1) as u64, (hi_b - j) as u64)
-        } else {
-            for (u, blk) in self.blocks.iter().enumerate() {
-                let mut cnt = 0u64;
-                for &c in &blk.members {
-                    if self.dag.is_ancestor(c, j) {
-                        cnt += 1;
-                    }
-                }
-                u_anc_j[u] = cnt;
-            }
-            (0, 0)
-        };
-        let s_idx: Vec<usize> = (0..self.single_entries.len()).collect();
-        let tf_idx: Vec<usize> = (0..self.two_fault_entries.len()).collect();
-        let fr_idx: Vec<usize> = (0..self.fix_regress_entries.len()).collect();
-
-        let (wf1, eig1) = if self.model_post[0] > 0.0 && !s_idx.is_empty() {
-            let (h1_0, sc) =
-                subset_entropy_and_scale(&self.single_entries, &s_idx, |e| (e.prob, e.mult));
-            self.eval_single_eig_at(j, b_j, in_j, out_j, &u_anc_j, &s_idx, sc, h1_0)
-        } else {
-            (0.0, 0.0)
-        };
-        let (wf2, eig2) = if self.model_post[1] > 0.0 && !tf_idx.is_empty() {
-            let (h2_0, sc) =
-                subset_entropy_and_scale(&self.two_fault_entries, &tf_idx, |e| (e.prob, e.mult));
-            self.eval_two_fault_eig_at(j, b_j, in_j, out_j, &u_anc_j, &tf_idx, sc, h2_0)
-        } else {
-            (0.0, 0.0)
-        };
-        let (wf3, eig3) = if self.model_post[2] > 0.0 && !fr_idx.is_empty() {
-            let (h3_0, sc) =
-                subset_entropy_and_scale(&self.fix_regress_entries, &fr_idx, |e| (e.prob, e.mult));
-            self.eval_fix_regress_eig_at(b_j, in_j, out_j, &fr_idx, sc, h3_0)
-        } else {
-            (0.0, 0.0)
-        };
-
-        let p_fail = self.model_post[0] * wf1 + self.model_post[1] * wf2 + self.model_post[2] * wf3;
-        let cond_h = self.model_post[0] * binary_entropy(wf1)
-            + self.model_post[1] * binary_entropy(wf2)
-            + self.model_post[2] * binary_entropy(wf3);
-        let i_model = (binary_entropy(p_fail) - cond_h).max(0.0);
-        let score = i_model
-            + self.model_post[0] * eig1
-            + self.model_post[1] * eig2
-            + self.model_post[2] * eig3;
-        (p_fail.clamp(0.0, 1.0), score)
+        let (scored, _) = self.score_candidates_budgeted(vec![j], usize::MAX);
+        scored
+            .into_iter()
+            .next()
+            .map(|(_, eig, pf)| (pf, eig))
+            .unwrap_or((0.5, 0.0))
     }
 
     pub(crate) fn predictive_fail_prob_at(&self, j: usize) -> f64 {
-        self.score_probe_exact(j).0
+        self.predictive_fail_prob_at_budgeted(j, BASE_EIG_WORK_BUDGET)
+            .0
+    }
+
+    pub(crate) fn predictive_fail_prob_at_budgeted(
+        &self,
+        j: usize,
+        work_budget: usize,
+    ) -> (f64, usize) {
+        let budget = work_budget.max(1);
+        let k = self.blocks.len();
+        let is_lin = self.dag.is_linear();
+        let wpn = if is_lin {
+            0
+        } else {
+            self.dag.words_per_node().max(1)
+        };
+        let setup_ops = if is_lin {
+            1
+        } else {
+            k.saturating_mul(wpn).max(1)
+        };
+        if setup_ops.saturating_add(1) > budget {
+            return (0.5, 1);
+        }
+
+        let hyp_budget = budget.saturating_sub(setup_ops);
+        let ns = if self.model_post[0] > 0.0 {
+            self.single_entries.len()
+        } else {
+            0
+        };
+        let ntf = if self.model_post[1] > 0.0 {
+            self.two_fault_entries.len()
+        } else {
+            0
+        };
+        let nfr = if self.model_post[2] > 0.0 {
+            self.fix_regress_entries.len()
+        } else {
+            0
+        };
+        let (s_cap, tf_cap, fr_cap) = allocate_model_caps(hyp_budget, ns, ntf, nfr);
+        let s_idx = top_mass_indices(&self.single_entries, |e| e.prob, s_cap);
+        let tf_idx = top_mass_indices(&self.two_fault_entries, |e| e.prob, tf_cap);
+        let fr_idx = top_mass_indices(&self.fix_regress_entries, |e| e.prob, fr_cap);
+
+        let mut u_anc_j = vec![0u64; k];
+        let mut ops = 0usize;
+        let b_j = self.block_of[j];
+        let (in_j, out_j) = self.compute_u_anc_j(j, &mut u_anc_j, &mut ops);
+
+        let wf1 = if self.model_post[0] > 0.0 && !s_idx.is_empty() {
+            let total: f64 = s_idx.iter().map(|&i| self.single_entries[i].prob).sum();
+            let scale = if total > 0.0 { 1.0 / total } else { 1.0 };
+            ops = ops.saturating_add(s_idx.len());
+            self.eval_single_eig_at(j, b_j, in_j, out_j, &u_anc_j, &s_idx, scale, 0.0)
+                .0
+        } else {
+            0.0
+        };
+        let fr_reserve = if self.model_post[2] > 0.0 {
+            fr_idx.len()
+        } else {
+            0
+        };
+        let wf2 = if self.model_post[1] > 0.0 && !tf_idx.is_empty() {
+            let total: f64 = tf_idx.iter().map(|&i| self.two_fault_entries[i].prob).sum();
+            let scale = if total > 0.0 { 1.0 / total } else { 1.0 };
+            self.eval_two_fault_eig_at(
+                j,
+                b_j,
+                in_j,
+                out_j,
+                &u_anc_j,
+                &tf_idx,
+                scale,
+                0.0,
+                &mut ops,
+                budget.saturating_sub(fr_reserve),
+            )
+            .0
+        } else {
+            0.0
+        };
+        let wf3 = if self.model_post[2] > 0.0 && !fr_idx.is_empty() {
+            let total: f64 = fr_idx
+                .iter()
+                .map(|&i| self.fix_regress_entries[i].prob)
+                .sum();
+            let scale = if total > 0.0 { 1.0 / total } else { 1.0 };
+            ops = ops.saturating_add(fr_idx.len());
+            self.eval_fix_regress_eig_at(b_j, in_j, out_j, &fr_idx, scale, 0.0)
+                .0
+        } else {
+            0.0
+        };
+
+        let p_fail = self.model_post[0] * wf1 + self.model_post[1] * wf2 + self.model_post[2] * wf3;
+        (p_fail.clamp(0.0, 1.0), ops.max(1))
+    }
+
+    /// Exact bitset split of ordered pairs `{(a in u, b in v) : a ≺ b}` with respect to `j`:
+    /// returns `(n0, n1, n2)` counting `(a ⋠ j ∧ b ⋠ j, a ⪯ j ∧ b ⋠ j, b ⪯ j)` while
+    /// charging every bitset word operation to `ops` and never exceeding `op_limit`.
+    #[allow(clippy::too_many_arguments)]
+    fn count_ordered_split(
+        &self,
+        u: usize,
+        v: usize,
+        ord_mult: u64,
+        j: usize,
+        ua: u64,
+        va: u64,
+        ops: &mut usize,
+        op_limit: usize,
+    ) -> (u64, u64, u64) {
+        if ord_mult == 0 {
+            return (0, 0, 0);
+        }
+        let wu = self.blocks[u].members.len() as u64;
+        let wv = self.blocks[v].members.len() as u64;
+        if ord_mult == wu * wv {
+            let n2 = wu * va;
+            let n1 = ua * (wv - va);
+            let n0 = (wu - ua) * (wv - va);
+            return (n0, n1, n2);
+        }
+        if ua == 0 {
+            return (ord_mult, 0, 0);
+        }
+        if va == wv {
+            return (0, 0, ord_mult);
+        }
+        if va == 0 && ua == wu {
+            return (0, ord_mult, 0);
+        }
+
+        let wpn = self.dag.words_per_node();
+        let u_bits = &self.blocks[u].member_bits;
+
+        if ua == wu {
+            let count_in = va <= (wv - va);
+            let scan_members = if count_in { va } else { wv - va } as usize;
+            let needed = scan_members.saturating_mul(wpn);
+            if ops.saturating_add(needed) > op_limit {
+                let n2 = ((ord_mult as u128 * va as u128) / (wv as u128).max(1)) as u64;
+                return (0, ord_mult - n2, n2);
+            }
+            let mut acc = 0u64;
+            for &b in &self.blocks[v].members {
+                if self.dag.is_ancestor(b, j) == count_in {
+                    let anc_b = self.dag.ancestors_words(b);
+                    for (&a, &m) in anc_b.iter().zip(u_bits.iter()) {
+                        acc += (a & m).count_ones() as u64;
+                    }
+                    *ops = ops.saturating_add(wpn);
+                }
+            }
+            let n2 = if count_in { acc } else { ord_mult - acc };
+            return (0, ord_mult.saturating_sub(n2), n2);
+        }
+
+        let needed = self.blocks[v]
+            .members
+            .len()
+            .saturating_add(1)
+            .saturating_mul(wpn);
+        if ops.saturating_add(needed) > op_limit {
+            let n2 = ((ord_mult as u128 * va as u128) / (wv as u128).max(1)) as u64;
+            let rem = ord_mult - n2;
+            let n1 = ((rem as u128 * ua as u128) / (wu as u128).max(1)) as u64;
+            return (rem - n1, n1, n2);
+        }
+        let anc_j = self.dag.ancestors_words(j);
+        let u_in_bits: Vec<u64> = anc_j
+            .iter()
+            .zip(u_bits.iter())
+            .map(|(&a, &m)| a & m)
+            .collect();
+        *ops = ops.saturating_add(wpn);
+        let mut n2 = 0u64;
+        let mut n1 = 0u64;
+        for &b in &self.blocks[v].members {
+            let anc_b = self.dag.ancestors_words(b);
+            if va > 0 && self.dag.is_ancestor(b, j) {
+                for (&a, &m) in anc_b.iter().zip(u_bits.iter()) {
+                    n2 += (a & m).count_ones() as u64;
+                }
+            } else {
+                for (&a, &m) in anc_b.iter().zip(u_in_bits.iter()) {
+                    n1 += (a & m).count_ones() as u64;
+                }
+            }
+            *ops = ops.saturating_add(wpn);
+        }
+        let n0 = ord_mult.saturating_sub(n1 + n2);
+        (n0, n1, n2)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2443,13 +2865,18 @@ impl MultiFaultEngine {
         indices: &[usize],
         scale: f64,
         h0: f64,
+        ops: &mut usize,
+        op_limit: usize,
     ) -> (f64, f64) {
         let mut wf = 0.0_f64;
         let mut lwf = 0.0_f64;
         let mut wp = 0.0_f64;
         let mut lwp = 0.0_f64;
 
-        for &idx in indices {
+        for (pos, &idx) in indices.iter().enumerate() {
+            *ops = ops.saturating_add(1);
+            let rem_entries = indices.len() - 1 - pos;
+            let split_limit = op_limit.saturating_sub(rem_entries);
             let e = &self.two_fault_entries[idx];
             let pc = (e.prob * scale) / (e.mult as f64);
             let wu = self.blocks[e.u].members.len() as u64;
@@ -2469,31 +2896,17 @@ impl MultiFaultEngine {
                         } else {
                             (e.mult, 0, 0)
                         }
-                    } else if e.mult == wu * wv {
-                        let ua = u_anc_j[e.u];
-                        let va = u_anc_j[e.v];
-                        let n2 = wu * va;
-                        let n1 = ua * (wv - va);
-                        let n0 = (wu - ua) * (wv - va);
-                        (n0, n1, n2)
                     } else {
-                        let (mut n0, mut n1, mut n2) = (0u64, 0u64, 0u64);
-                        for &a in &self.blocks[e.u].members {
-                            let a_in = self.dag.is_ancestor(a, j);
-                            for &b in &self.blocks[e.v].members {
-                                if !self.dag.is_ancestor(a, b) {
-                                    continue;
-                                }
-                                if self.dag.is_ancestor(b, j) {
-                                    n2 += 1;
-                                } else if a_in {
-                                    n1 += 1;
-                                } else {
-                                    n0 += 1;
-                                }
-                            }
-                        }
-                        (n0, n1, n2)
+                        self.count_ordered_split(
+                            e.u,
+                            e.v,
+                            e.mult,
+                            j,
+                            u_anc_j[e.u],
+                            u_anc_j[e.v],
+                            ops,
+                            split_limit,
+                        )
                     };
                     [
                         (n0, e.rates[0]),
@@ -2503,31 +2916,44 @@ impl MultiFaultEngine {
                     ]
                 }
                 TwoFaultPairKind::Incomparable => {
+                    let ua = u_anc_j[e.u];
+                    let va = u_anc_j[e.v];
                     let (n00, n10, n01, n11) = if e.mult == wu * wv {
-                        let ua = u_anc_j[e.u];
-                        let va = u_anc_j[e.v];
                         (
                             (wu - ua) * (wv - va),
                             ua * (wv - va),
                             (wu - ua) * va,
                             ua * va,
                         )
+                    } else if ua == 0 && va == 0 {
+                        (e.mult, 0, 0, 0)
                     } else {
-                        let (mut n00, mut n10, mut n01, mut n11) = (0u64, 0u64, 0u64, 0u64);
-                        for &a in &self.blocks[e.u].members {
-                            let a_in = self.dag.is_ancestor(a, j);
-                            for &b in &self.blocks[e.v].members {
-                                if self.dag.is_ancestor(a, b) || self.dag.is_ancestor(b, a) {
-                                    continue;
-                                }
-                                match (a_in, self.dag.is_ancestor(b, j)) {
-                                    (false, false) => n00 += 1,
-                                    (true, false) => n10 += 1,
-                                    (false, true) => n01 += 1,
-                                    (true, true) => n11 += 1,
-                                }
-                            }
-                        }
+                        let (_, o_uv_n1, o_uv_n2) = self.count_ordered_split(
+                            e.u,
+                            e.v,
+                            e.ord_uv_mult,
+                            j,
+                            ua,
+                            va,
+                            ops,
+                            split_limit,
+                        );
+                        let (_, o_vu_n1, o_vu_n2) = self.count_ordered_split(
+                            e.v,
+                            e.u,
+                            e.ord_vu_mult,
+                            j,
+                            va,
+                            ua,
+                            ops,
+                            split_limit,
+                        );
+                        let n11 = (ua * va).saturating_sub(o_uv_n2 + o_vu_n2).min(e.mult);
+                        let n10 = (ua * (wv - va)).saturating_sub(o_uv_n1).min(e.mult - n11);
+                        let n01 = ((wu - ua) * va)
+                            .saturating_sub(o_vu_n1)
+                            .min(e.mult - n11 - n10);
+                        let n00 = e.mult - n11 - n10 - n01;
                         (n00, n10, n01, n11)
                     };
                     [
@@ -2644,6 +3070,48 @@ impl MultiFaultEngine {
     }
 }
 
+fn allocate_model_caps(budget: usize, ns: usize, ntf: usize, nfr: usize) -> (usize, usize, usize) {
+    let total = ns.saturating_add(ntf).saturating_add(nfr);
+    if total <= budget {
+        return (ns, ntf, nfr);
+    }
+    if budget == 0 {
+        return (0, 0, 0);
+    }
+    let counts = [ns, ntf, nfr];
+    let mut caps = [0usize; 3];
+    let mut rem = budget;
+    for i in 0..3 {
+        if counts[i] > 0 && rem > 0 {
+            caps[i] = 1;
+            rem -= 1;
+        }
+    }
+    if rem > 0 {
+        let rest_tot: usize = (0..3).map(|i| counts[i] - caps[i]).sum();
+        if rest_tot > 0 {
+            let base_rem = rem;
+            for i in 0..3 {
+                let avail = counts[i] - caps[i];
+                let add = ((avail as u128 * base_rem as u128) / (rest_tot as u128)) as usize;
+                let add = add.min(avail).min(rem);
+                caps[i] += add;
+                rem -= add;
+            }
+            for i in 0..3 {
+                if rem == 0 {
+                    break;
+                }
+                let avail = counts[i] - caps[i];
+                let add = avail.min(rem);
+                caps[i] += add;
+                rem -= add;
+            }
+        }
+    }
+    (caps[0], caps[1], caps[2])
+}
+
 fn dist_entropy(dist: &[f64]) -> f64 {
     let mut h = 0.0_f64;
     for &p in dist.iter().skip(1) {
@@ -2690,4 +3158,145 @@ where
         }
     }
     (h.max(0.0), scale)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bitset_ordered_and_incomparable_splits_match_naive_member_pair_walk_exactly() {
+        // Periodic merge DAG with 3 cycles (76 nodes) where mixed block pairs contain both
+        // ordered and incomparable commit pairs (`e.mult < wu * wv`).
+        let mut oids = vec![format!("{:040x}", 0usize)];
+        let mut parents = vec![Vec::new()];
+        let mut main_tip = 0usize;
+        for _ in 0..3 {
+            let fork = main_tip;
+            let mut branch_tip = fork;
+            for _ in 0..9 {
+                let idx = oids.len();
+                oids.push(format!("{idx:040x}"));
+                parents.push(vec![branch_tip]);
+                branch_tip = idx;
+            }
+            let mut lane_tip = fork;
+            for _ in 0..15 {
+                let idx = oids.len();
+                oids.push(format!("{idx:040x}"));
+                parents.push(vec![lane_tip]);
+                lane_tip = idx;
+            }
+            let merge_idx = oids.len();
+            oids.push(format!("{merge_idx:040x}"));
+            parents.push(vec![lane_tip, branch_tip]);
+            main_tip = merge_idx;
+        }
+        let dag = CommitDag::from_parents(oids, parents).unwrap();
+        let mut eng = MultiFaultEngine::new(
+            dag.clone(),
+            MultiFaultConfig::new(FaultModel::Auto, PriorConfig::default()),
+        )
+        .unwrap();
+        eng.record_observation(0, false).unwrap();
+        eng.record_observation(35, true).unwrap();
+        eng.record_observation(75, true).unwrap();
+
+        let mut verified_mixed = false;
+        let mut u_anc_j = vec![0u64; eng.blocks.len()];
+        for j in 1..dag.len() {
+            let mut ops = 0usize;
+            let _ = eng.compute_u_anc_j(j, &mut u_anc_j, &mut ops);
+            for e in &eng.two_fault_entries {
+                let wu = eng.blocks[e.u].members.len() as u64;
+                let wv = eng.blocks[e.v].members.len() as u64;
+                if e.mult != wu * wv {
+                    verified_mixed = true;
+                }
+                match e.kind {
+                    TwoFaultPairKind::Ordered => {
+                        let mut o = 0usize;
+                        let got = eng.count_ordered_split(
+                            e.u,
+                            e.v,
+                            e.mult,
+                            j,
+                            u_anc_j[e.u],
+                            u_anc_j[e.v],
+                            &mut o,
+                            usize::MAX,
+                        );
+                        let (mut n0, mut n1, mut n2) = (0u64, 0u64, 0u64);
+                        for &a in &eng.blocks[e.u].members {
+                            let a_in = dag.is_ancestor(a, j);
+                            for &b in &eng.blocks[e.v].members {
+                                if !dag.is_ancestor(a, b) {
+                                    continue;
+                                }
+                                if dag.is_ancestor(b, j) {
+                                    n2 += 1;
+                                } else if a_in {
+                                    n1 += 1;
+                                } else {
+                                    n0 += 1;
+                                }
+                            }
+                        }
+                        assert_eq!(got, (n0, n1, n2), "ordered mismatch at j={j}");
+                    }
+                    TwoFaultPairKind::Incomparable => {
+                        let ua = u_anc_j[e.u];
+                        let va = u_anc_j[e.v];
+                        let mut o = 0usize;
+                        let (_, o_uv_n1, o_uv_n2) = eng.count_ordered_split(
+                            e.u,
+                            e.v,
+                            e.ord_uv_mult,
+                            j,
+                            ua,
+                            va,
+                            &mut o,
+                            usize::MAX,
+                        );
+                        let (_, o_vu_n1, o_vu_n2) = eng.count_ordered_split(
+                            e.v,
+                            e.u,
+                            e.ord_vu_mult,
+                            j,
+                            va,
+                            ua,
+                            &mut o,
+                            usize::MAX,
+                        );
+                        let got_n11 = (ua * va) - o_uv_n2 - o_vu_n2;
+                        let got_n10 = (ua * (wv - va)) - o_uv_n1;
+                        let got_n01 = ((wu - ua) * va) - o_vu_n1;
+                        let got_n00 = e.mult - got_n11 - got_n10 - got_n01;
+
+                        let (mut n00, mut n10, mut n01, mut n11) = (0u64, 0u64, 0u64, 0u64);
+                        for &a in &eng.blocks[e.u].members {
+                            let a_in = dag.is_ancestor(a, j);
+                            for &b in &eng.blocks[e.v].members {
+                                if dag.is_ancestor(a, b) || dag.is_ancestor(b, a) {
+                                    continue;
+                                }
+                                match (a_in, dag.is_ancestor(b, j)) {
+                                    (false, false) => n00 += 1,
+                                    (true, false) => n10 += 1,
+                                    (false, true) => n01 += 1,
+                                    (true, true) => n11 += 1,
+                                }
+                            }
+                        }
+                        assert_eq!(
+                            (got_n00, got_n10, got_n01, got_n11),
+                            (n00, n10, n01, n11),
+                            "incomparable mismatch at j={j}"
+                        );
+                    }
+                }
+            }
+        }
+        assert!(verified_mixed, "DAG must exercise mixed block pairs");
+    }
 }

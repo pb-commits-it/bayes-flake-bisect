@@ -125,21 +125,17 @@ pub fn execute_replay(args: &ReplayLogArgs) -> ExitCode {
                     return ExitCode::from(1);
                 }
             };
-            match update_res {
-                Ok(()) => {}
+            let terminal_err = match update_res {
+                Ok(()) => None,
                 Err(PosteriorError::ZeroNoiseContradiction { .. }) => {
-                    status = BisectStatus::GoodFailedZeroNoise;
-                    break;
+                    Some(BisectStatus::GoodFailedZeroNoise)
                 }
-                Err(PosteriorError::AllCandidatesUntestable) => {
-                    status = BisectStatus::AllUntestable;
-                    break;
-                }
+                Err(PosteriorError::AllCandidatesUntestable) => Some(BisectStatus::AllUntestable),
                 Err(e) => {
                     eprintln!("error: {e}");
                     return ExitCode::from(1);
                 }
-            }
+            };
             if t.step > 0 {
                 candidate_runs += 1;
             }
@@ -155,6 +151,10 @@ pub fn execute_replay(args: &ReplayLogArgs) -> ExitCode {
                 map_probability: map_prob,
                 entropy_bits: engine.entropy_bits(),
             });
+            if let Some(st) = terminal_err {
+                status = st;
+                break;
+            }
         }
 
         if status == BisectStatus::MaxRunsExhausted && engine.is_converged() {
@@ -208,21 +208,17 @@ pub fn execute_replay(args: &ReplayLogArgs) -> ExitCode {
                     return ExitCode::from(1);
                 }
             };
-            match update_res {
-                Ok(()) => {}
+            let terminal_err = match update_res {
+                Ok(()) => None,
                 Err(PosteriorError::ZeroNoiseContradiction { .. }) => {
-                    status = BisectStatus::GoodFailedZeroNoise;
-                    break;
+                    Some(BisectStatus::GoodFailedZeroNoise)
                 }
-                Err(PosteriorError::AllCandidatesUntestable) => {
-                    status = BisectStatus::AllUntestable;
-                    break;
-                }
+                Err(PosteriorError::AllCandidatesUntestable) => Some(BisectStatus::AllUntestable),
                 Err(e) => {
                     eprintln!("error: {e}");
                     return ExitCode::from(1);
                 }
-            }
+            };
             if t.step > 0 {
                 candidate_runs += 1;
             }
@@ -238,6 +234,10 @@ pub fn execute_replay(args: &ReplayLogArgs) -> ExitCode {
                 map_probability: map_prob,
                 entropy_bits: engine.entropy_bits(),
             });
+            if let Some(st) = terminal_err {
+                status = st;
+                break;
+            }
         }
 
         if status == BisectStatus::MaxRunsExhausted && engine.is_converged() {
