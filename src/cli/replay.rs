@@ -1,5 +1,9 @@
-//! Offline audit log replay and prior/model sensitivity inspection (`bayes-bisect replay-log`).
+//! Offline audit log and JSONL journal replay with prior/model sensitivity inspection
+//! (`bayes-bisect replay-log`).
 
+use std::fs::File;
+use std::io::Read;
+use std::path::Path;
 use std::process::ExitCode;
 
 use crate::math::{
@@ -10,19 +14,58 @@ use crate::runner::RunOutcome;
 
 use super::args::ReplayLogArgs;
 use super::display::{print_summary, render_sparkline};
+use super::journal::{looks_like_journal, parse_and_verify_bytes};
 use super::report::{
-    build_multi_fault_report, build_report, read_report_json, status_exit_code, write_report_json,
-    BisectStatus, TrialRecord,
+    build_multi_fault_report, build_report, status_exit_code, validate_report_schema,
+    write_report_json, BisectReport, BisectStatus, TrialRecord, MAX_REPORT_BYTES,
 };
 
+/// Loads either a JSON audit report or a hash-chained JSONL session journal strictly read-only.
+pub fn load_report_or_journal_readonly(
+    path: &Path,
+    recover_truncated: bool,
+) -> Result<(BisectReport, usize), String> {
+    let file = File::open(path).map_err(|e| format!("failed to open {}: {e}", path.display()))?;
+    let mut raw = Vec::new();
+    file.take(MAX_REPORT_BYTES + 1)
+        .read_to_end(&mut raw)
+        .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+    if raw.len() as u64 > MAX_REPORT_BYTES {
+        return Err(format!(
+            "input file {} exceeds safety cap of {} bytes",
+            path.display(),
+            MAX_REPORT_BYTES
+        ));
+    }
+
+    if looks_like_journal(&raw) {
+        let parsed = parse_and_verify_bytes(&raw, recover_truncated)
+            .map_err(|e| format!("journal verification failed for {}: {e}", path.display()))?;
+        let truncated = parsed.truncated_tail_bytes;
+        let report = parsed.into_replay_report()?;
+        Ok((report, truncated))
+    } else {
+        let report: BisectReport = serde_json::from_slice(&raw)
+            .map_err(|e| format!("invalid audit report JSON in {}: {e}", path.display()))?;
+        validate_report_schema(&report)?;
+        Ok((report, 0))
+    }
+}
+
 pub fn execute_replay(args: &ReplayLogArgs) -> ExitCode {
-    let saved = match read_report_json(&args.report_path) {
-        Ok(r) => r,
-        Err(e) => {
-            eprintln!("error: {e}");
-            return ExitCode::from(1);
-        }
-    };
+    let (saved, truncated_tail_bytes) =
+        match load_report_or_journal_readonly(&args.report_path, args.recover_truncated) {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("error: {e}");
+                return ExitCode::from(1);
+            }
+        };
+    if truncated_tail_bytes > 0 {
+        eprintln!(
+            "warning: ignored {truncated_tail_bytes} unterminated trailing bytes in read-only replay"
+        );
+    }
 
     let prior = PriorConfig {
         culprit_alpha: args.prior_alpha.unwrap_or(saved.prior.culprit_alpha),
@@ -51,7 +94,7 @@ pub fn execute_replay(args: &ReplayLogArgs) -> ExitCode {
         }
     };
 
-    if effective_model == FaultModel::Single {
+    let mut report = if effective_model == FaultModel::Single {
         let mut engine = match PosteriorEngine::new(dag, prior) {
             Ok(e) => e,
             Err(e) => {
@@ -119,7 +162,7 @@ pub fn execute_replay(args: &ReplayLogArgs) -> ExitCode {
             candidate_runs,
             spark
         );
-        let report = build_report(
+        build_report(
             &engine,
             &subjects,
             status,
@@ -127,95 +170,95 @@ pub fn execute_replay(args: &ReplayLogArgs) -> ExitCode {
             saved.jobs,
             candidate_runs,
             replayed_trials,
-        );
-        print_summary(&report);
+        )
+    } else {
+        let mut engine =
+            match MultiFaultEngine::new(dag, MultiFaultConfig::new(effective_model, prior)) {
+                Ok(e) => e,
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return ExitCode::from(1);
+                }
+            };
 
-        if let Some(path) = &args.json_out {
-            if let Err(e) = write_report_json(path, &report) {
-                eprintln!("error: {e}");
-                return ExitCode::from(1);
+        let mut status = BisectStatus::MaxRunsExhausted;
+        let mut replayed_trials = Vec::with_capacity(saved.trials.len());
+        let mut candidate_runs = 0usize;
+
+        for t in &saved.trials {
+            let update_res = match t.outcome {
+                RunOutcome::Skip => engine.mark_untestable(t.commit_idx),
+                RunOutcome::Pass => engine.record_observation(t.commit_idx, false),
+                RunOutcome::Fail | RunOutcome::Timeout => {
+                    engine.record_observation(t.commit_idx, true)
+                }
+                RunOutcome::Interrupted => {
+                    status = BisectStatus::Interrupted;
+                    break;
+                }
+            };
+            match update_res {
+                Ok(()) => {}
+                Err(PosteriorError::ZeroNoiseContradiction { .. }) => {
+                    status = BisectStatus::GoodFailedZeroNoise;
+                    break;
+                }
+                Err(PosteriorError::AllCandidatesUntestable) => {
+                    status = BisectStatus::AllUntestable;
+                    break;
+                }
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return ExitCode::from(1);
+                }
             }
+            if t.step > 0 {
+                candidate_runs += 1;
+            }
+            let (map_idx, map_prob) = engine.map_culprit();
+            replayed_trials.push(TrialRecord {
+                step: t.step,
+                commit_idx: t.commit_idx,
+                commit_oid: t.commit_oid.clone(),
+                outcome: t.outcome,
+                exit_code: t.exit_code,
+                duration_ms: t.duration_ms,
+                map_culprit_idx: map_idx,
+                map_probability: map_prob,
+                entropy_bits: engine.entropy_bits(),
+            });
         }
-        return status_exit_code(status);
-    }
 
-    let mut engine = match MultiFaultEngine::new(dag, MultiFaultConfig::new(effective_model, prior))
-    {
-        Ok(e) => e,
-        Err(e) => {
-            eprintln!("error: {e}");
-            return ExitCode::from(1);
+        if status == BisectStatus::MaxRunsExhausted && engine.is_converged() {
+            status = BisectStatus::Converged;
         }
+
+        let spark = render_sparkline(engine.posterior_distribution(), 40);
+        println!(
+            "Replayed {} events ({} candidate runs, model={}) | posterior: {}",
+            replayed_trials.len(),
+            candidate_runs,
+            effective_model,
+            spark
+        );
+        build_multi_fault_report(
+            &engine,
+            &subjects,
+            status,
+            saved.stress,
+            saved.jobs,
+            candidate_runs,
+            replayed_trials,
+        )
     };
 
-    let mut status = BisectStatus::MaxRunsExhausted;
-    let mut replayed_trials = Vec::with_capacity(saved.trials.len());
-    let mut candidate_runs = 0usize;
+    report.session_id = saved.session_id;
+    report.journal_head_hash = saved.journal_head_hash;
 
-    for t in &saved.trials {
-        let update_res = match t.outcome {
-            RunOutcome::Skip => engine.mark_untestable(t.commit_idx),
-            RunOutcome::Pass => engine.record_observation(t.commit_idx, false),
-            RunOutcome::Fail | RunOutcome::Timeout => engine.record_observation(t.commit_idx, true),
-            RunOutcome::Interrupted => {
-                status = BisectStatus::Interrupted;
-                break;
-            }
-        };
-        match update_res {
-            Ok(()) => {}
-            Err(PosteriorError::ZeroNoiseContradiction { .. }) => {
-                status = BisectStatus::GoodFailedZeroNoise;
-                break;
-            }
-            Err(PosteriorError::AllCandidatesUntestable) => {
-                status = BisectStatus::AllUntestable;
-                break;
-            }
-            Err(e) => {
-                eprintln!("error: {e}");
-                return ExitCode::from(1);
-            }
-        }
-        if t.step > 0 {
-            candidate_runs += 1;
-        }
-        let (map_idx, map_prob) = engine.map_culprit();
-        replayed_trials.push(TrialRecord {
-            step: t.step,
-            commit_idx: t.commit_idx,
-            commit_oid: t.commit_oid.clone(),
-            outcome: t.outcome,
-            exit_code: t.exit_code,
-            duration_ms: t.duration_ms,
-            map_culprit_idx: map_idx,
-            map_probability: map_prob,
-            entropy_bits: engine.entropy_bits(),
-        });
-    }
-
-    if status == BisectStatus::MaxRunsExhausted && engine.is_converged() {
-        status = BisectStatus::Converged;
-    }
-
-    let spark = render_sparkline(engine.posterior_distribution(), 40);
-    println!(
-        "Replayed {} events ({} candidate runs, model={}) | posterior: {}",
-        replayed_trials.len(),
-        candidate_runs,
-        effective_model,
-        spark
-    );
-    let report = build_multi_fault_report(
-        &engine,
-        &subjects,
-        status,
-        saved.stress,
-        saved.jobs,
-        candidate_runs,
-        replayed_trials,
-    );
     print_summary(&report);
+    if let Some(head) = &report.journal_head_hash {
+        println!("journal_head_hash={head}");
+    }
 
     if let Some(path) = &args.json_out {
         if let Err(e) = write_report_json(path, &report) {
@@ -223,5 +266,5 @@ pub fn execute_replay(args: &ReplayLogArgs) -> ExitCode {
             return ExitCode::from(1);
         }
     }
-    status_exit_code(status)
+    status_exit_code(report.status)
 }

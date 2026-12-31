@@ -28,7 +28,7 @@ pub enum BisectStatus {
     Interrupted,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CommitNode {
     pub idx: usize,
     pub oid: String,
@@ -79,6 +79,10 @@ pub struct BisectReport {
     pub fault_model: Option<FaultModel>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub multi_fault: Option<MultiFaultSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub journal_head_hash: Option<String>,
 }
 
 pub fn build_report(
@@ -135,6 +139,8 @@ pub fn build_report(
         trials,
         fault_model: None,
         multi_fault: None,
+        session_id: None,
+        journal_head_hash: None,
     }
 }
 
@@ -193,6 +199,8 @@ pub fn build_multi_fault_report(
         trials,
         fault_model: Some(engine.config().model),
         multi_fault: Some(summary),
+        session_id: None,
+        journal_head_hash: None,
     }
 }
 

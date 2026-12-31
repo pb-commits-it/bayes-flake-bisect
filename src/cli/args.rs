@@ -100,6 +100,15 @@ pub struct RunArgs {
     /// Optional output path for the structured JSON audit report.
     #[arg(long)]
     pub json_out: Option<PathBuf>,
+    /// Create a new crash-safe hash-chained JSONL session journal at this path.
+    #[arg(long, conflicts_with = "resume")]
+    pub journal: Option<PathBuf>,
+    /// Resume an interrupted or exhausted session from an existing JSONL journal.
+    #[arg(long, conflicts_with = "journal")]
+    pub resume: Option<PathBuf>,
+    /// Discard an unterminated trailing partial line when resuming a crashed journal.
+    #[arg(long, default_value_t = false, requires = "resume")]
+    pub recover_truncated: bool,
     /// Suppress per-step terminal progress sparklines.
     #[arg(long, default_value_t = false)]
     pub quiet: bool,
@@ -127,6 +136,9 @@ pub struct ReplayLogArgs {
     /// Optional override for fault model (`single`, `two-fault`, `fix-and-regress`, `auto`).
     #[arg(long)]
     pub model: Option<FaultModel>,
+    /// Ignore an unterminated trailing partial line when replaying a JSONL journal read-only.
+    #[arg(long, default_value_t = false)]
+    pub recover_truncated: bool,
     /// Optional path to write the replayed JSON audit report.
     #[arg(long)]
     pub json_out: Option<PathBuf>,
